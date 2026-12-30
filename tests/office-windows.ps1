@@ -1,0 +1,102 @@
+# Run against the compiled Office fixtures using desktop Word and Excel.
+param([Parameter(Mandatory=$true)][string]$Directory)
+$ErrorActionPreference = 'Stop'
+$Directory = (Resolve-Path -LiteralPath $Directory).Path
+$word = New-Object -ComObject Word.Application
+try {
+    $word.Visible = $false
+    $word.DisplayAlerts = 0
+    $word.AutomationSecurity = 3
+    foreach ($name in 'office','graphics','math','math-extended','table-header') {
+        $path = Join-Path $Directory "$name.docx"
+        $doc = $word.Documents.Open($path, $false, $true, $false)
+        try {
+            $doc.Repaginate()
+            $pages = $doc.ComputeStatistics(2)
+            $summary = [ordered]@{
+                file=$name; word=$word.Version; mode=$doc.CompatibilityMode; pages=$pages; tables=$doc.Tables.Count
+                equations=$doc.OMaths.Count; images=$doc.InlineShapes.Count
+                footnotes=$doc.Footnotes.Count; contents=$doc.TablesOfContents.Count
+                footerFields=$doc.Sections.Item(1).Footers.Item(1).Range.Fields.Count
+            }
+            $summary | ConvertTo-Json -Compress
+            if ($name -eq 'office') {
+                if ($pages -ne 2 -or $summary.tables -ne 1 -or $summary.footnotes -ne 2 -or
+                    $summary.contents -ne 1 -or $summary.footerFields -ne 2) {
+                    throw 'Word did not recognize the expected document structure'
+                }
+                $doc.TablesOfContents.Item(1).Update()
+                if ($doc.TablesOfContents.Item(1).Range.Paragraphs.Count -lt 2) {
+                    throw 'Table of contents update failed'
+                }
+            }
+            if ($name -eq 'math-extended' -and ($summary.equations -ne 6 -or
+                $summary.images -ne 0)) { throw 'Expected six editable equations' }
+            if ($name -eq 'math' -and $summary.equations -ne 5) { throw 'Missing Office Math' }
+            if ($name -eq 'graphics' -and $summary.images -ne 4) { throw 'Missing graphics' }
+            if ($name -eq 'table-header' -and ($doc.Tables.Count -ne 1 -or
+                $doc.Tables.Item(1).Rows.Count -ne 41)) { throw 'Missing table rows' }
+        } finally { $doc.Close(0) }
+    }
+    # Exercise editing on a disposable copy. Keep the original fixture intact.
+    $copy = Join-Path $Directory ("edit-" + [guid]::NewGuid() + ".docx")
+    Copy-Item -LiteralPath (Join-Path $Directory 'office.docx') -Destination $copy
+    try {
+        $doc = $word.Documents.Open($copy, $false, $false, $false)
+        try {
+            $doc.Range(0,0).InsertBefore("roundtrip")
+            $doc.Save()
+        } finally { $doc.Close(0) }
+        $doc = $word.Documents.Open($copy, $false, $true, $false)
+        try {
+            if ($doc.Content.Text -notmatch 'roundtrip' -or $doc.Footnotes.Count -ne 2 -or
+                $doc.TablesOfContents.Count -ne 1) { throw 'Word save and reopen failed' }
+            [ordered]@{file='office';savedAndReopened=$true} | ConvertTo-Json -Compress
+        } finally { $doc.Close(0) }
+    } finally { Remove-Item -LiteralPath $copy }
+} finally { $word.Quit() }
+
+$excel = New-Object -ComObject Excel.Application
+try {
+    $excel.Visible = $false
+    $excel.DisplayAlerts = $false
+    $excel.AutomationSecurity = 3
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'sales.xlsx'),0,$true)
+    try {
+        $excel.CalculateFull()
+        $old = $book.Worksheets.Item(2).Range('B2').Value2
+        $book.Worksheets.Item(1).Range('B2').Value2 = 121.0
+        $excel.CalculateFull()
+        $new = $book.Worksheets.Item(2).Range('B2').Value2
+        [ordered]@{file='sales';excel=$excel.Version;initial=$old;updated=$new} | ConvertTo-Json -Compress
+        if ($old -ne 11820 -or $new -ne 11855.5) { throw 'Unexpected spreadsheet total' }
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'types.xlsx'),0,$true)
+    try {
+        if ($book.Worksheets.Item(1).Range('A4').HasFormula -or
+            $book.Worksheets.Item(1).Range('A2').Value2 -ne '00123' -or
+            $book.Worksheets.Item(2).Range('A1').MergeArea.Count -ne 4) {
+            throw 'Spreadsheet type or merge mismatch'
+        }
+        [ordered]@{file='types';excel=$excel.Version;merged=4;literal=$true} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'charts.xlsx'),0,$true)
+    try {
+        $sheet = $book.Worksheets.Item(1)
+        $charts = $sheet.ChartObjects()
+        if ($charts.Count -ne 4) { throw 'Expected four native charts' }
+        $sheet.Range('B2').Value2 = 4321.0
+        $excel.CalculateFull()
+        $kinds = foreach ($i in 1..4) {
+            $chart = $charts.Item($i).Chart
+            $series = $chart.SeriesCollection(1)
+            $values = $series.Values
+            if ($series.Points().Count -ne 3 -or $values.GetValue($values.GetLowerBound(0)) -ne 4321) {
+                throw 'Chart did not follow the source cell'
+            }
+            $chart.ChartType
+        }
+        if (($kinds | Sort-Object) -join ',' -ne '4,5,51,57') { throw "Chart types: $kinds" }
+        [ordered]@{file='charts';types=$kinds;updated=4321} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+} finally { $excel.Quit() }

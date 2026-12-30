@@ -1,0 +1,21 @@
+[package]
+name = "typst-xlsx"
+description = "Typst's XLSX exporter."
+version = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+categories = { workspace = true }
+keywords = { workspace = true }
+readme = "README.md"
+
+[dependencies]
+typst-library = { workspace = true }
+typst-syntax = { workspace = true }
+rust_xlsxwriter = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,339 @@
+"""Run with python3 tests/xlsx/run.py target/debug/typst after building the CLI."""
+
+from datetime import date
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import posixpath
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+
+
+HERE = Path(__file__).resolve().parent
+SALES = HERE / "sales.typ"
+X = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+SIMPLE = '#excel.workbook(excel.sheet("Test", excel.row("a", 2)))'
+
+
+def cli(*args, source=None, error=None, cwd=None):
+    env = os.environ.copy()
+    env.pop("TYPST_FEATURES", None)
+    p = subprocess.run(
+        [BINARY, *args], capture_output=True, env=env, timeout=60, cwd=cwd,
+        input=source.encode() if source is not None else None,
+    )
+    stderr = p.stderr.decode(errors="replace")
+    if error is None:
+        if p.returncode != 0:
+            raise AssertionError(stderr)
+    elif (p.returncode <= 0 or p.stdout or "error:" not in stderr
+          or error.lower() not in stderr.lower() or "panicked" in stderr):
+        raise AssertionError(f"expected failure containing {error!r}, got {p!r}")
+    if (dest := os.getenv("TYPST_OFFICE_CASES")) and p.stdout.startswith(b"PK"):
+        name = hashlib.sha256(p.stdout).hexdigest()[:16] + ".xlsx"
+        (Path(dest) / name).write_bytes(p.stdout)
+    return p.stdout
+
+
+class Package:
+    def __init__(self, data):
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.names = z.namelist()
+            if z.testzip() or len(set(self.names)) != len(self.names):
+                raise AssertionError("invalid ZIP or duplicate part")
+            self.parts = {
+                n: ET.fromstring(z.read(n)) for n in self.names
+                if n.endswith((".xml", ".rels"))
+            }
+        self.book = self.parts["xl/workbook.xml"]
+        self.styles = self.parts["xl/styles.xml"]
+        rels = self.parts["xl/_rels/workbook.xml.rels"]
+        targets = {r.get("Id"): r.get("Target") for r in rels}
+        self.sheets = {
+            s.get("name"): self.parts["xl/" + targets[s.get(R + "id")]]
+            for s in self.book.iter(X + "sheet")
+        }
+        strings = self.parts.get("xl/sharedStrings.xml", [])
+        self.strings = ["".join(s.itertext()) for s in strings]
+
+    def cells(self, name):
+        return {c.get("r"): c for c in self.sheets[name].iter(X + "c")}
+
+    def string(self, cell):
+        if cell.get("t") == "inlineStr":
+            return "".join(cell.find(X + "is").itertext())
+        if cell.get("t") != "s":
+            raise AssertionError(f"expected text at {cell.get('r')}")
+        return self.strings[int(cell.findtext(X + "v"))]
+
+    def style(self, cell):
+        return self.styles.find(X + "cellXfs")[int(cell.get("s", "0"))]
+
+
+class XlsxTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sales = Package(cli("compile", "--format", "xlsx", SALES, "-"))
+        cls.types = Package(cli("compile", "-f", "xlsx", HERE / "types.typ", "-"))
+
+    def reject(self, source, error="error:"):
+        cli("compile", "-f", "xlsx", "-", "-", source=source, error=error)
+
+    def test_extension_and_inferred_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "销售.XLSX"
+            cli("compile", SALES, path)
+            self.assertEqual(list(Package(path.read_bytes()).sheets), ["销售明细", "汇总"])
+            (Path(tmp) / "main.typ").write_text(SIMPLE, encoding="utf8")
+            cli("compile", "--format", "xlsx", "main.typ", cwd=tmp)
+            self.assertTrue((Path(tmp) / "main.xlsx").exists())
+
+    def test_stdin_stdout(self):
+        data = cli("compile", "-f", "xlsx", "-", "-", source=SIMPLE)
+        self.assertTrue(data.startswith(b"PK"))
+        self.assertEqual(list(Package(data).sheets), ["Test"])
+
+    def test_target(self):
+        result = cli("eval", "--target", "xlsx", "--format", "json", "target()")
+        self.assertEqual(json.loads(result), "xlsx")
+
+    def test_page_selection(self):
+        cli("compile", "-f", "xlsx", "--pages", "1", SALES, "-", error="--pages")
+
+    def test_package(self):
+        book = self.sales
+        self.assertEqual(list(book.sheets), ["销售明细", "汇总"])
+        types = {t.get("PartName"): t.get("ContentType")
+                 for t in book.parts["[Content_Types].xml"]}
+        self.assertEqual(types["/xl/workbook.xml"],
+                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
+        for part, xml in book.parts.items():
+            if part.endswith(".rels"):
+                self.assertEqual(len(xml), len({r.get("Id") for r in xml}))
+                for r in xml:
+                    self.assertNotEqual(r.get("TargetMode"), "External")
+                    path = posixpath.join(posixpath.dirname(posixpath.dirname(part)),
+                                          r.get("Target"))
+                    self.assertIn(posixpath.normpath(path).lstrip("/"), book.names)
+
+    def test_calculation(self):
+        book = self.sales
+        cells = book.cells("销售明细")
+        for i, (region, amount) in enumerate([("华东", 4260), ("华南", 3360), ("华北", 4200)], 2):
+            self.assertEqual(book.string(cells[f"A{i}"]), region)
+            formula = cells[f"D{i}"]
+            self.assertEqual(formula.findtext(X + "f"), f"B{i}*C{i}")
+            self.assertEqual(float(formula.findtext(X + "v")), amount)
+        total = book.cells("汇总")["B2"]
+        self.assertEqual(total.findtext(X + "f"), "SUM('销售明细'!D2:D4)")
+        self.assertEqual(float(total.findtext(X + "v")), 11820)
+        self.assertEqual(book.book.find(X + "calcPr").get("fullCalcOnLoad"), "1")
+
+    def test_formula_cache(self):
+        cells = self.types.cells("Dates & values")
+        self.assertEqual(cells["A5"].findtext(X + "f"), "B2+B3")
+        self.assertFalse(cells["A5"].findtext(X + "v"))
+        self.assertEqual(float(cells["B5"].findtext(X + "v")), 0)
+
+    def test_styles(self):
+        book = self.sales
+        cells = book.cells("销售明细")
+        xf = book.style(cells["A1"])
+        font = book.styles.find(X + "fonts")[int(xf.get("fontId"))]
+        fill = book.styles.find(X + "fills")[int(xf.get("fillId"))]
+        self.assertIsNotNone(font.find(X + "b"))
+        self.assertEqual(font.find(X + "color").get("rgb"), "FFFFFFFF")
+        self.assertEqual(fill.find(f".//{X}fgColor").get("rgb"), "FF184966")
+        formats = {fmt.get("numFmtId"): fmt.get("formatCode")
+                   for fmt in book.styles.find(X + "numFmts")}
+        self.assertEqual(formats[book.style(cells["D2"]).get("numFmtId")], "#,##0.00")
+
+    def test_layout(self):
+        sheet = self.sales.sheets["销售明细"]
+        self.assertEqual(sheet.find(X + "autoFilter").get("ref"), "A1:D4")
+        self.assertTrue(all(float(c.get("width")) >= 12 for c in sheet.find(X + "cols")))
+        pane = self.types.sheets["Dates & values"].find(f".//{X}pane")
+        self.assertEqual(pane.get("state"), "frozen")
+        self.assertEqual(pane.get("topLeftCell"), "B2")
+
+    def test_merge_placement(self):
+        book = self.types
+        merged = book.sheets["Merges"].find(f".//{X}mergeCell")
+        self.assertEqual(merged.get("ref"), "A1:B2")
+        cells = book.cells("Merges")
+        for ref, value in [("A1", "Title"), ("C1", "Right"), ("C2", "Below"), ("A3", "Left")]:
+            self.assertEqual(book.string(cells[ref]), value)
+        style = book.style(cells["A1"])
+        align = style.find(X + "alignment")
+        self.assertEqual(align.get("horizontal"), "center")
+        self.assertEqual(align.get("wrapText"), "1")
+        font = book.styles.find(X + "fonts")[int(style.get("fontId"))]
+        self.assertIsNotNone(font.find(X + "i"))
+        self.assertIsNotNone(font.find(X + "u"))
+
+    def test_native_types(self):
+        cells = self.types.cells("Dates & values")
+        self.assertEqual(self.types.string(cells["A2"]), "00123")
+        self.assertEqual(cells["B2"].get("t", "n"), "n")
+        self.assertEqual(float(cells["B3"].findtext(X + "v")), -3.25)
+        for ref, flag in [("C2", "1"), ("C3", "0")]:
+            self.assertEqual(cells[ref].get("t"), "b")
+            self.assertEqual(cells[ref].findtext(X + "v"), flag)
+        if "D2" in cells:
+            self.assertIsNone(cells["D2"].find(X + "v"))
+        serial = (date(2024, 2, 29) - date(1899, 12, 30)).days
+        for ref, value in [("E2", serial), ("F2", serial + 0.5)]:
+            self.assertAlmostEqual(float(cells[ref].findtext(X + "v")), value)
+            self.assertNotEqual(self.types.style(cells[ref]).get("numFmtId"), "0")
+
+    def test_literal_text(self):
+        cells = self.types.cells("Dates & values")
+        for ref, text in [("A3", "中文 & <xml>"), ("E3", "  padded  "), ("F3", "A\nB"),
+                          ("A4", "=1+2"), ("B4", "+1"), ("C4", "-2"), ("D4", "@example"),
+                          ("E4", "=SUM(B2:B3)"), ("F4", "00001111222233334444")]:
+            self.assertEqual(self.types.string(cells[ref]), text)
+            self.assertIsNone(cells[ref].find(X + "f"))
+
+    def test_native_chart_types_anchors_and_series(self):
+        book = Package(cli("compile", "-f", "xlsx", HERE / "charts.typ", "-"))
+        chart = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+        drawing = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
+        main = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+
+        def related(path, link, kind):
+            base, name = posixpath.split(path)
+            rels = book.parts[f"{base}/_rels/{name}.rels"]
+            rel, = [r for r in rels if r.get("Id") == link.attrib[R + "id"]]
+            self.assertTrue(rel.attrib["Type"].endswith("/" + kind))
+            self.assertNotEqual(rel.get("TargetMode"), "External")
+            return posixpath.normpath(posixpath.join(base, rel.attrib["Target"])).lstrip("/")
+
+        sheet = book.sheets["Sales Data"]
+        link, = sheet.iter(X + "drawing")
+        path = related("xl/worksheets/sheet1.xml", link, "drawing")
+        expected = {
+            (4, 1): ("barChart", "col", "Sales by region"),
+            (13, 1): ("barChart", "bar", "Regional totals"),
+            (4, 19): ("lineChart", None, "Sales comparison"),
+            (13, 19): ("pieChart", None, "Sales share"),
+        }
+        for anchor in book.parts[path]:
+            origin = anchor.find(drawing + "from")
+            pos = tuple(int(origin.findtext(drawing + a)) for a in ("col", "row"))
+            self.assertIn(pos, expected)
+            kind, direction, title = expected.pop(pos)
+            link, = anchor.iter(chart + "chart")
+            part = book.parts[related(path, link, "chart")]
+            label = part.find(f"{chart}chart/{chart}title")
+            self.assertEqual("".join(t.text for t in label.iter(main + "t")), title)
+            shape = part.find(f".//{chart}plotArea/{chart}{kind}")
+            self.assertIsNotNone(shape, title)
+            if direction:
+                self.assertEqual(shape.find(chart + "barDir").attrib["val"], direction)
+            series, = shape.iter(chart + "ser")
+            categories = series.find(chart + "cat")
+            values = series.find(chart + "val")
+            self.assertEqual(categories.findtext(f".//{chart}f"), "'Sales Data'!$A$2:$A$4")
+            self.assertEqual(values.findtext(f".//{chart}f"), "'Sales Data'!$B$2:$B$4")
+            self.assertEqual([v.text for v in categories.iter(chart + "v")],
+                             ["East", "South", "North"])
+            self.assertEqual([float(v.text) for v in values.iter(chart + "v")],
+                             [4260, 3360, 4200])
+        self.assertFalse(expected, "missing charts")
+
+    def test_invalid_chart_sources_and_anchors(self):
+        for option, bad in [
+            ("kind", "unknown"), ("categories", "Other!A2:A4"),
+            ("categories", "A1:B3"), ("categories", "A2:A3"),
+            ("categories", "A2:A5"), ("categories", "A4:A2"),
+            ("categories", "A0:A2"), ("values", "B3:B5"),
+            ("values", "C2:C4"), ("values", "SUM(B2:B4)"),
+            ("values", "[other.xlsx]Sheet1!B2:B4"), ("at", "E2:F3"),
+            ("at", "E0"), ("at", "A1048577"), ("at", "XFE1"),
+            ("at", "Sheet!E2"), ("at", ""),
+        ]:
+            with self.subTest(option=option, value=bad):
+                args = dict(kind="column", categories="A2:A4", values="B2:B4", at="E2")
+                args[option] = bad
+                spec = 'excel.chart("{kind}", "{categories}", "{values}", at: "{at}")'
+                self.reject(
+                    '#excel.workbook(excel.sheet("S", charts: (' + spec.format(**args)
+                    + ',), excel.row("Name", "Sales"), excel.row("East", 1), '
+                    'excel.row("South", 2), excel.row("North", 3)))'
+                )
+
+    def test_workbook_root(self):
+        for src in ["", "Plain text", SIMPLE + "\n" + SIMPLE, SIMPLE + "\ntrailing text"]:
+            with self.subTest(src=src):
+                self.reject(src, "excel.workbook")
+
+    def test_invalid_sheets(self):
+        sheet = 'excel.sheet("Test", excel.row(1))'
+        for name in ["", "test", "Bad/Name", "X" * 32]:
+            with self.subTest(name=name):
+                self.reject(f'#excel.workbook({sheet}, excel.sheet("{name}", excel.row(2)))')
+
+    def test_invalid_sheet_settings(self):
+        for option in ["widths: (0,)", "freeze-columns: 16384", "freeze-rows: 1048576"]:
+            with self.subTest(option=option):
+                self.reject(f'#excel.workbook(excel.sheet("S", {option}, excel.row(1)))')
+        self.reject('#excel.workbook(excel.sheet("S", auto-filter: true, '
+                    'excel.row(excel.cell(1, colspan: 2))))', "auto-filter")
+
+    def test_wrong_output_target(self):
+        cli("compile", "-f", "pdf", "-", "-", source=SIMPLE, error="xlsx")
+
+    def test_expansion_limit(self):
+        self.reject('#excel.workbook(excel.sheet("Test", '
+                    'excel.row(excel.cell(1, colspan: 2000, rowspan: 2000))))',
+                    "expanded cells")
+
+    def test_invalid_cells(self):
+        for cell in [
+            'excel.cell(1, typo: true)', 'excel.cell(1, colspan: 0)',
+            'excel.cell(1, rowspan: 1048577)', 'excel.cell(1, colspan: 16385)',
+            'excel.cell(1, align: "bogus")', 'excel.cell(1, fill-color: "bad-color")',
+            'datetime(year: 1899, month: 12, day: 1)',
+            '1234567890123456', '"x" * 32768', 'excel.formula("")',
+            'excel.formula("WEBSERVICE(A1)")', 'excel.formula("[other.xlsx]Data!B3")',
+        ]:
+            with self.subTest(cell=cell):
+                self.reject(f'#excel.workbook(excel.sheet("S", excel.row({cell})))')
+
+    def test_formula_references_and_syntax(self):
+        for expr in ["SUM(A1,)", "A1+", "XFE1", "A1048577", "Missing!A1", "A1 B2",
+                     "IF(A1)", "SUM(" * 65 + "1" + ")" * 65]:
+            with self.subTest(expr=expr):
+                self.reject(f'#excel.workbook(excel.sheet("S", excel.row(excel.formula("{expr}"))))',
+                            "A1:")
+        src = """#excel.workbook(
+          excel.sheet("Totals", excel.row(excel.formula("SUM('Sales Data'!$B$1:$B$2)"))),
+          excel.sheet("Sales Data", excel.row(1, 2), excel.row(3, 4)),
+        )"""
+        cells = Package(cli("compile", "-f", "xlsx", "-", "-", source=src)).cells("Totals")
+        self.assertEqual(cells["A1"].findtext(X + "f"), "SUM('Sales Data'!$B$1:$B$2)")
+
+    def test_merge_conflict(self):
+        self.reject('''#excel.workbook(excel.sheet("Sheet",
+            excel.row(1, excel.cell("x", rowspan: 2)),
+            excel.row(excel.cell("y", colspan: 2)),
+        ))''', "overlap")
+
+    def test_invalid_input_preserves_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.xlsx"
+            path.write_bytes(b"original")
+            cli("compile", "-", path, source="Plain text", error="excel.workbook")
+            self.assertEqual(path.read_bytes(), b"original")
+
+
+if __name__ == "__main__":
+    BINARY = Path(sys.argv.pop(1)).resolve()
+    unittest.main(verbosity=2)

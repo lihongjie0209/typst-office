@@ -1,0 +1,510 @@
+//! Convert realized Typst content into editable Word document nodes.
+
+use comemo::Track;
+use typst_library::diag::{At, SourceResult, bail, warning};
+use typst_library::engine::Engine;
+use typst_library::format::DocumentFormatOptions;
+use typst_library::foundations::{Content, Context, NativeElement, StyleChain};
+use typst_library::introspection::{Counter, Locator, SplitLocator, TagElem};
+use typst_library::layout::resolve::{CellGrid, Entry};
+use typst_library::layout::{
+    BlockBody, BlockElem, BoxElem, HElem, OuterVAlignment, PagebreakElem,
+};
+use typst_library::math::EquationElem;
+use typst_library::model::{
+    Destination, DirectLinkElem, DocumentInfo, EnumElem, FigureCaption, FigureElem,
+    FootnoteBody, FootnoteElem, HeadingElem, LinkElem, ListElem, OutlineElem, ParElem,
+    TableElem, TitleElem,
+};
+use typst_library::routines::{Arenas, FragmentKind, RealizationKind};
+use typst_library::text::{
+    self, FontStyle, FontWeight, LinebreakElem, RawElem, SmartQuoteElem, SmartQuoter,
+    SmartQuotes, SpaceElem, StrikeElem, TextElem, UnderlineElem,
+};
+use typst_library::visualize::{ImageElem, Paint};
+use typst_syntax::Spanned;
+
+use crate::model::OutlineEntry;
+use crate::{Cell, Node, RunStyle};
+
+pub(crate) fn convert(
+    engine: &mut Engine,
+    content: &Content,
+    styles: StyleChain,
+) -> SourceResult<Vec<Node>> {
+    let styles = styles.to_map().outside();
+    let styles = StyleChain::new(&styles);
+    let mut info = DocumentInfo::default();
+    info.populate(styles);
+    info.populate_locale(styles);
+    let mut options = DocumentFormatOptions::new(&engine.library.formats);
+    options.populate(Spanned::detached(styles));
+    let mut converter = Converter {
+        engine,
+        locator: Locator::root().split(),
+        quoter: SmartQuoter::new(),
+        previous: None,
+        in_note: false,
+    };
+    converter.realize(
+        content,
+        styles,
+        RealizationKind::Document { info: &mut info, options: &mut options },
+        Format::default(),
+    )
+}
+
+/// Formatting applied to a subtree in addition to the text style chain.
+#[derive(Default, Copy, Clone)]
+struct Format {
+    heading: bool,
+    underline: bool,
+    strike: bool,
+    code: bool,
+    available: Option<typst_library::layout::Abs>,
+}
+
+struct Converter<'a, 'b> {
+    engine: &'a mut Engine<'b>,
+    locator: SplitLocator<'static>,
+    quoter: SmartQuoter,
+    previous: Option<char>,
+    in_note: bool,
+}
+
+impl Converter<'_, '_> {
+    fn realize(
+        &mut self,
+        content: &Content,
+        styles: StyleChain,
+        kind: RealizationKind,
+        format: Format,
+    ) -> SourceResult<Vec<Node>> {
+        self.engine.route.check_layout_depth().at(content.span())?;
+        let root = matches!(kind, RealizationKind::Document { .. });
+        let arenas = Arenas::default();
+        let children = (self.engine.library.routines.realize)(
+            kind,
+            self.engine,
+            &mut self.locator,
+            &arenas,
+            content,
+            styles,
+        )?;
+        self.engine.route.increase();
+        let mut out = vec![];
+        let mut sections = crate::encode::running::Sections::default();
+        let result = children.into_iter().try_for_each(|(child, styles)| {
+            if root
+                && !child.is::<TagElem>()
+                && !child.is::<PagebreakElem>()
+                && let Some(section) =
+                    sections.start(self.engine, styles, child.span())?
+            {
+                out.push(section);
+            }
+            self.handle(child, styles, format, &mut out)
+        });
+        self.engine.route.decrease();
+        result?;
+        Ok(out)
+    }
+
+    fn fragment(
+        &mut self,
+        content: &Content,
+        styles: StyleChain,
+        format: Format,
+    ) -> SourceResult<Vec<Node>> {
+        self.quoter = SmartQuoter::new();
+        self.previous = None;
+        self.realize(
+            content,
+            styles,
+            RealizationKind::Fragment { kind: &mut FragmentKind::Block },
+            format,
+        )
+    }
+
+    fn inline(
+        &mut self,
+        content: &Content,
+        styles: StyleChain,
+        format: Format,
+    ) -> SourceResult<Vec<Node>> {
+        self.realize(content, styles, RealizationKind::Par, format)
+    }
+
+    fn paragraph(
+        &mut self,
+        content: &Content,
+        styles: StyleChain,
+        heading: Option<usize>,
+        format: Format,
+    ) -> SourceResult<Node> {
+        self.quoter = SmartQuoter::new();
+        self.previous = None;
+        let body = self.inline(
+            content,
+            styles,
+            Format { heading: heading.is_some(), ..format },
+        )?;
+        Ok(Node::Paragraph { heading, body })
+    }
+
+    /// Convert the resolved table grid so explicit cell positions, gutters and
+    /// spans follow Typst's own placement rules.
+    fn table(
+        &mut self,
+        grid: &CellGrid,
+        styles: StyleChain,
+        format: Format,
+    ) -> SourceResult<Node> {
+        let count = grid.non_gutter_column_count();
+        let available = format
+            .available
+            .unwrap_or_else(|| crate::page::Page::new(styles).area().x);
+        let columns = crate::table::Columns::new(grid, styles, available);
+        let mut rows = Vec::with_capacity(grid.non_gutter_row_count());
+        for (y, entries) in grid.entries.chunks(count).enumerate() {
+            let mut row = vec![];
+            for (x, entry) in entries.iter().enumerate() {
+                let (cell, origin, merge) = match entry {
+                    Entry::Cell(cell) => {
+                        (cell, y, (cell.rowspan.get() > 1).then_some(true))
+                    }
+                    // Word requires a continuation at the same column on
+                    // each subsequent row, with the original span and style.
+                    Entry::Merged { parent } if *parent % count == x => (
+                        grid.entries[*parent].as_cell().unwrap(),
+                        *parent / count,
+                        Some(false),
+                    ),
+                    Entry::Merged { .. } => continue,
+                };
+                let style =
+                    crate::table::CellStyle::new(cell, grid, &columns, x, origin, styles);
+                let format = Format { available: Some(style.content_width()), ..format };
+                let body = if merge == Some(false) {
+                    vec![]
+                } else {
+                    self.fragment(&cell.body, styles, format)?
+                };
+                row.push(Cell { style, body, colspan: cell.colspan.get(), merge });
+            }
+            rows.push(row);
+        }
+        // Word repeats only a contiguous prefix of header rows.
+        let mut headers = 0;
+        let step = if grid.has_gutter { 2 } else { 1 };
+        for header in &grid.headers {
+            if !header.repeated || header.range.start / step != headers {
+                break;
+            }
+            headers = header.range.end.div_ceil(step);
+        }
+        Ok(Node::Table { headers, columns, rows })
+    }
+
+    fn handle(
+        &mut self,
+        child: &Content,
+        styles: StyleChain,
+        format: Format,
+        out: &mut Vec<Node>,
+    ) -> SourceResult<()> {
+        let span = child.span();
+        if let Some(elem) = child.to_packed::<TagElem>() {
+            out.push(Node::Tag(elem.tag.clone()));
+        } else if let Some(elem) = child.to_packed::<ParElem>() {
+            out.push(self.paragraph(&elem.body, styles, None, format)?);
+        } else if let Some(elem) = child.to_packed::<HeadingElem>() {
+            let mut body = elem.body.clone();
+            if let Some(numbering) = elem.numbering.get_ref(styles) {
+                let number = Counter::of(HeadingElem::ELEM).display_at(
+                    self.engine,
+                    elem.location().unwrap(),
+                    styles,
+                    numbering,
+                    span,
+                );
+                body = self.engine.delay(number).spanned(span)
+                    + SpaceElem::shared().clone()
+                    + body;
+            }
+            // The Word TOC field uses built-in heading styles. Keep unlisted
+            // headings (including the outline title) out on field refresh.
+            let level =
+                elem.outlined.get(styles).then(|| elem.resolve_level(styles).get());
+            out.push(self.paragraph(&body, styles, level, format)?);
+        } else if let Some(elem) = child.to_packed::<OutlineElem>() {
+            if let Some(title) = elem.realize_title(styles) {
+                out.extend(self.fragment(&title, styles, format)?);
+            }
+            let depth = if elem.target.get_ref(styles).0 == HeadingElem::ELEM.select() {
+                Some(elem.depth.get(styles).map_or(9, |d| d.get().min(9)))
+            } else {
+                self.engine.sink.warn(warning!(
+                    span,
+                    "custom outline target exported as a static list of links in DOCX"
+                ));
+                None
+            };
+            let mut entries = vec![];
+            let context = Context::new(None, Some(styles));
+            let tree = elem.realize_tree(self.engine, styles);
+            let mut stack = self.engine.delay(tree);
+            stack.reverse();
+            while let Some(node) = stack.pop() {
+                let dest = node.entry.element_location().at(span)?;
+                let prefix = node.entry.prefix(self.engine, context.track(), span);
+                let mut text = String::new();
+                if let Some(prefix) = self.engine.delay(prefix) {
+                    text.push_str(&prefix.plain_text());
+                    text.push(' ');
+                }
+                text.push_str(&node.entry.body().at(span)?.plain_text());
+                entries.push(OutlineEntry { dest, level: node.level.get(), text });
+                stack.extend(node.children.into_iter().rev());
+            }
+            out.push(Node::Outline { depth, entries });
+        } else if let Some(elem) = child.to_packed::<TitleElem>() {
+            let body = elem.resolve_body(styles).at(span)?;
+            out.push(self.paragraph(&body, styles, None, format)?);
+        } else if let Some(elem) = child.to_packed::<PagebreakElem>() {
+            if !elem.weak.get(styles) {
+                out.push(Node::Pagebreak);
+            }
+        } else if child.is::<LinebreakElem>() {
+            self.previous = None;
+            out.push(Node::Linebreak);
+        } else if let Some(elem) = child.to_packed::<TextElem>() {
+            let text = match styles.get(TextElem::case) {
+                Some(case) => case.apply(&elem.text),
+                None => elem.text.to_string(),
+            };
+            self.text(out, text, styles, format);
+        } else if child.is::<SpaceElem>() {
+            self.text(out, " ".into(), styles, format);
+        } else if let Some(elem) = child.to_packed::<HElem>() {
+            if !elem.amount.is_zero() {
+                self.text(out, " ".into(), styles, format);
+            }
+        } else if let Some(elem) = child.to_packed::<SmartQuoteElem>() {
+            let double = elem.double.get(styles);
+            let quote = if elem.enabled.get(styles) {
+                let quotes = SmartQuotes::get(
+                    elem.quotes.get_ref(styles),
+                    styles.get(TextElem::lang),
+                    styles.get(TextElem::region),
+                    elem.alternative.get(styles),
+                );
+                self.quoter.quote(self.previous, &quotes, double)
+            } else {
+                SmartQuotes::fallback(double)
+            };
+            self.text(out, quote.into(), styles, format);
+        } else if let Some(elem) = child.to_packed::<UnderlineElem>() {
+            out.extend(self.inline(
+                &elem.body,
+                styles,
+                Format { underline: true, ..format },
+            )?);
+        } else if let Some(elem) = child.to_packed::<StrikeElem>() {
+            out.extend(self.inline(
+                &elem.body,
+                styles,
+                Format { strike: true, ..format },
+            )?);
+        } else if let Some(elem) = child.to_packed::<RawElem>() {
+            let mut body = vec![];
+            let code = Format { code: true, ..format };
+            for (i, line) in elem.lines.as_deref().unwrap_or_default().iter().enumerate()
+            {
+                if i > 0 {
+                    body.push(Node::Linebreak);
+                }
+                body.extend(self.inline(&line.clone().pack(), styles, code)?);
+            }
+            if elem.block.get(styles) {
+                out.push(Node::Paragraph { heading: None, body });
+            } else {
+                out.extend(body);
+            }
+        } else if let Some(elem) = child.to_packed::<LinkElem>() {
+            let body = self.inline(&elem.body, styles, format)?;
+            // Forward references resolve on a later introspection pass.
+            let dest = elem.dest.resolve_early(self.engine, span);
+            match self.engine.delay(dest.map(Some)) {
+                Some(Destination::Url(url)) => {
+                    out.push(Node::Link { url: url.into_inner().to_string(), body });
+                }
+                Some(Destination::Location(dest)) => {
+                    out.push(Node::InternalLink { dest, body });
+                }
+                Some(Destination::Position(_)) => {
+                    self.engine
+                        .sink
+                        .warn(warning!(span, "positional link exported as text in DOCX"));
+                    out.extend(body);
+                }
+                None => out.extend(body),
+            }
+        } else if let Some(elem) = child.to_packed::<DirectLinkElem>() {
+            let body = self.inline(&elem.body, styles, format)?;
+            out.push(Node::InternalLink { dest: elem.loc, body });
+        } else if let Some(elem) = child.to_packed::<ImageElem>()
+            && let Some(image) = crate::image::image(elem, styles)
+        {
+            out.push(Node::Image(image));
+        } else if let Some(elem) = child.to_packed::<EquationElem>()
+            && crate::math::supported(&elem.body)
+        {
+            let equation = Node::Equation(elem.body.clone());
+            if elem.block.get(styles) {
+                out.push(Node::Paragraph { heading: None, body: vec![equation] });
+            } else {
+                out.push(equation);
+            }
+        } else if crate::fallback::needed(child, styles) {
+            let locator = self.locator.next(&span);
+            out.push(crate::fallback::render(self.engine, child, styles, locator)?);
+        } else if let Some(elem) = child.to_packed::<TableElem>() {
+            out.push(self.table(elem.grid.as_ref().unwrap(), styles, format)?);
+        } else if let Some(elem) = child.to_packed::<ListElem>() {
+            let items = elem
+                .children
+                .iter()
+                .map(|item| self.fragment(&item.body, styles, format))
+                .collect::<SourceResult<_>>()?;
+            out.push(Node::List { ordered: false, items });
+        } else if let Some(elem) = child.to_packed::<EnumElem>() {
+            let items = elem
+                .children
+                .iter()
+                .map(|item| self.fragment(&item.body, styles, format))
+                .collect::<SourceResult<_>>()?;
+            out.push(Node::List { ordered: true, items });
+        } else if let Some(elem) = child.to_packed::<BoxElem>() {
+            if let Some(body) = elem.body.get_ref(styles) {
+                out.extend(self.inline(body, styles, format)?);
+            }
+        } else if let Some(elem) = child.to_packed::<BlockElem>() {
+            match elem.body.get_ref(styles) {
+                None => {}
+                Some(BlockBody::Content(body)) => {
+                    out.extend(self.fragment(body, styles, format)?);
+                }
+                Some(_) => self.engine.sink.warn(warning!(
+                    span,
+                    "custom layout block was ignored during DOCX export"
+                )),
+            }
+        } else if let Some(elem) = child.to_packed::<FigureElem>() {
+            let mut body = elem.body.clone();
+            if let Some(caption) = elem.caption.get_cloned(styles) {
+                body = match caption.position.get(styles) {
+                    OuterVAlignment::Top => caption.pack() + body,
+                    OuterVAlignment::Bottom => body + caption.pack(),
+                };
+            }
+            out.extend(self.fragment(&body, styles, format)?);
+        } else if let Some(elem) = child.to_packed::<FigureCaption>() {
+            let caption = elem.realize(self.engine, styles);
+            let body = self.engine.delay(caption);
+            out.push(self.paragraph(&body, styles, None, format)?);
+        } else if let Some(elem) = child.to_packed::<FootnoteElem>() {
+            match &elem.body {
+                FootnoteBody::Content(body) => {
+                    if self.in_note {
+                        bail!(span, "DOCX does not support nested footnotes");
+                    }
+                    if elem.numbering.get_ref(styles)
+                        != StyleChain::default().get_ref(FootnoteElem::numbering)
+                    {
+                        self.engine.sink.warn(warning!(
+                            span,
+                            "DOCX uses automatic decimal footnote numbering"
+                        ));
+                    }
+                    // The note is a separate text stream. Quotes inside the note
+                    // must not affect a surrounding quotation in the main story.
+                    let quoter = std::mem::replace(&mut self.quoter, SmartQuoter::new());
+                    let previous = self.previous;
+                    self.in_note = true;
+                    let body = self.fragment(body, styles, Format::default())?;
+                    self.in_note = false;
+                    self.quoter = quoter;
+                    self.previous = previous;
+                    out.push(Node::Footnote { label: elem.label(), body });
+                }
+                FootnoteBody::Reference(target) => {
+                    out.push(Node::NoteRef { target: *target, span });
+                }
+            }
+        } else {
+            let text = child.plain_text();
+            if text.is_empty() {
+                self.engine.sink.warn(warning!(
+                    span,
+                    "{} was ignored during DOCX export",
+                    child.elem().name()
+                ));
+            } else {
+                self.engine.sink.warn(warning!(
+                    span,
+                    "{} exported as plain text in DOCX",
+                    child.elem().name()
+                ));
+                self.text(out, text.to_string(), styles, format);
+            }
+        }
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        out: &mut Vec<Node>,
+        text: String,
+        styles: StyleChain,
+        format: Format,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.previous = text.chars().next_back();
+        let variant = text::variant(styles);
+        let style = RunStyle {
+            bold: variant.weight >= FontWeight::SEMIBOLD,
+            italic: variant.style != FontStyle::Normal,
+            underline: format.underline,
+            strike: format.strike,
+            code: format.code,
+            size_pt: (!format.heading && styles.has(TextElem::size))
+                .then(|| styles.resolve(TextElem::size).to_pt()),
+            font: styles
+                .has(TextElem::font)
+                .then(|| {
+                    styles
+                        .get_ref(TextElem::font)
+                        .0
+                        .first()
+                        .map(|font| font.as_str().to_owned())
+                })
+                .flatten(),
+            color: match styles.get_ref(TextElem::fill) {
+                Paint::Solid(color) if styles.has(TextElem::fill) => {
+                    Some(color.to_hex()[1..7].to_ascii_uppercase())
+                }
+                _ => None,
+            },
+        };
+        if let Some(Node::Text(previous, previous_style)) = out.last_mut()
+            && *previous_style == style
+        {
+            previous.push_str(&text);
+        } else {
+            out.push(Node::Text(text, style));
+        }
+    }
+}

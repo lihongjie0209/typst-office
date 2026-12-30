@@ -1,5 +1,5 @@
 name: Continuous integration
-on: [push, pull_request, merge_group]
+on: [pull_request, merge_group, workflow_dispatch]
 
 env:
   RUSTFLAGS: "-Dwarnings"
@@ -60,6 +60,17 @@ jobs:
         env:
           # Only generate annotations from one matrix configuration.
           USE_GITHUB_ANNOTATIONS: ${{ startsWith(matrix.os, 'ubuntu-') && matrix.bits == 64 }}
+
+      - name: Test Office export
+        if: matrix.bits == 64
+        shell: bash
+        run: |
+          cargo build --locked -p typst-cli
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python3 tests/office.py target/debug/typst --openxml
+          else
+            python tests/office.py target/debug/typst.exe
+          fi
 
       - name: Generate missing live output and regenerate the test report
         # Regenerate only on jobs that upload a report.

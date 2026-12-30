@@ -15,10 +15,11 @@
 //! - **Layouting:**
 //!   Next, the content is [laid out] into a
 //!   [`PagedDocument`](typst_layout::PagedDocument) containing one [frame] per
-//!   page with items at fixed positions.
+//!   page with items at fixed positions. HTML, DOCX, and XLSX export produce
+//!   structured documents before pagination.
 //! - **Exporting:**
-//!   These frames can finally be exported into an output format (currently PDF,
-//!   PNG, SVG, and HTML).
+//!   Frames can be exported as PDF, PNG, or SVG. Structured documents are
+//!   encoded in the corresponding output format.
 //!
 //! [tokens]: typst_syntax::SyntaxKind
 //! [parsed]: typst_syntax::parse
@@ -66,6 +67,8 @@ use typst_utils::Protected;
 /// Supported outputs are
 /// - the `PagedDocument` (defined in `typst_layout`)
 /// - the `HtmlDocument` (defined in `typst_html`)
+/// - the `DocxDocument` (defined in `typst_docx`)
+/// - the `XlsxDocument` (defined in `typst_xlsx`)
 ///
 /// Returns the compilation output alongside warnings, if any. The contained
 /// result is
@@ -104,7 +107,7 @@ fn compile_impl<T: Output>(
 ) -> SourceResult<T> {
     let library = world.library();
     match T::target() {
-        Target::Paged => {}
+        Target::Paged | Target::Docx | Target::Xlsx => {}
         Target::Html => warn_or_error_for_html(&library.features, sink)?,
         Target::Bundle => warn_or_error_for_bundle(&library.features, sink)?,
     }
@@ -331,6 +334,7 @@ static ROUTINES: LazyLock<Routines> = LazyLock::new(|| Routines {
         let mut rules = NativeRuleMap::new();
         typst_layout::register(&mut rules);
         typst_html::register(&mut rules);
+        typst_docx::register(&mut rules);
         rules
     },
     eval_string: typst_eval::eval_string,

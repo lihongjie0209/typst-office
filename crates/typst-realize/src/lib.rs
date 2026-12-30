@@ -27,11 +27,14 @@ use typst_library::layout::{
 };
 use typst_library::math::{EquationElem, Mathy};
 use typst_library::model::{
-    CiteElem, CiteGroup, DocumentElem, EnumElem, ListElem, ListItemLike, ListLike,
-    ParElem, ParbreakElem, TermsElem,
+    CiteElem, CiteGroup, DirectLinkElem, DocumentElem, EnumElem, FootnoteElem, LinkElem,
+    ListElem, ListItemLike, ListLike, ParElem, ParbreakElem, RefElem, TermsElem,
 };
 use typst_library::routines::{Arenas, FragmentKind, Pair, RealizationKind};
-use typst_library::text::{LinebreakElem, SmartQuoteElem, SpaceElem, TextElem};
+use typst_library::text::{
+    HighlightElem, LinebreakElem, OverlineElem, RawElem, SmallcapsElem, SmartQuoteElem,
+    SpaceElem, StrikeElem, SubElem, SuperElem, TextElem, UnderlineElem,
+};
 use typst_syntax::{Span, Spanned};
 use typst_utils::{ListSet, SliceExt, SmallBitSet};
 
@@ -117,7 +120,7 @@ struct GroupingRule {
     /// be visible to `finish`.
     tags: bool,
     /// Defines how the element relates to this kind of grouping.
-    effect: fn(&Content) -> GroupingEffect,
+    effect: fn(&Content, StyleChain) -> GroupingEffect,
     /// Defines whether styles for this kind of element interrupt the grouping.
     interrupt: fn(Element) -> bool,
     /// Should convert the accumulated elements in `s.sink[start..]` into
@@ -636,7 +639,7 @@ fn visit_styled<'a>(
             match s.kind {
                 RealizationKind::Bundle => {}
                 RealizationKind::Document { .. } => match outer.get(TargetElem::target) {
-                    Target::Paged => {
+                    Target::Paged | Target::Docx => {
                         // When there are page styles, we "break free" from our show
                         // rule cage.
                         pagebreak = true;
@@ -648,6 +651,10 @@ fn visit_styled<'a>(
                             "page set rule was ignored during HTML export"
                         ));
                     }
+                    Target::Xlsx => bail!(
+                        style.span(),
+                        "page configuration is not supported in XLSX export"
+                    ),
                     Target::Bundle => {}
                 },
                 _ => bail!(
@@ -718,7 +725,7 @@ fn visit_grouping_rules<'a>(
     let matching = s
         .rules
         .iter()
-        .find(|&rule| (rule.effect)(content) == GroupingEffect::Trigger);
+        .find(|&rule| (rule.effect)(content, styles) == GroupingEffect::Trigger);
 
     // Try to continue or finish an existing grouping.
     let mut i = 0;
@@ -729,7 +736,7 @@ fn visit_grouping_rules<'a>(
         }
 
         // If the element can be added to the active grouping, do it.
-        let effect = (active.rule.effect)(content);
+        let effect = (active.rule.effect)(content, styles);
         if !active.interrupted && effect != GroupingEffect::Interrupt {
             active.contains_neutral |= effect == GroupingEffect::Neutral;
             s.sink.push((content, styles));
@@ -875,9 +882,9 @@ fn finish_innermost_grouping(s: &mut State) -> SourceResult<()> {
         // then finish the individual subgroups separately.
         let elems = s.store_slice(&s.sink[start..]);
         s.sink.truncate(start);
-        for (is_neutral, slice) in
-            elems.group_by_key(|(c, _)| (rule.effect)(c) == GroupingEffect::Neutral)
-        {
+        for (is_neutral, slice) in elems.group_by_key(|(c, styles)| {
+            (rule.effect)(c, *styles) == GroupingEffect::Neutral
+        }) {
             if is_neutral {
                 for &(content, styles) in slice {
                     visit(s, content, styles)?;
@@ -887,8 +894,8 @@ fn finish_innermost_grouping(s: &mut State) -> SourceResult<()> {
                 // `finish_grouping` only takes care of trimming trailing
                 // elements as usually a grouping cannot start without a trigger
                 // element.
-                let trimmed = slice.trim_start_matches(|(c, _)| {
-                    (rule.effect)(c) != GroupingEffect::Trigger
+                let trimmed = slice.trim_start_matches(|(c, styles)| {
+                    (rule.effect)(c, *styles) != GroupingEffect::Trigger
                 });
                 let split = slice.len() - trimmed.len();
                 for &(content, styles) in &slice[..split] {
@@ -919,8 +926,9 @@ fn finish_grouping(
 ) -> SourceResult<()> {
     // Trim trailing non-trigger elements. At the start, they are already not
     // included precisely because they are not triggers.
-    let trimmed = s.sink[start..]
-        .trim_end_matches(|(c, _)| (rule.effect)(c) != GroupingEffect::Trigger);
+    let trimmed = s.sink[start..].trim_end_matches(|(c, styles)| {
+        (rule.effect)(c, *styles) != GroupingEffect::Trigger
+    });
     let mut end = start + trimmed.len();
 
     // Tags that are opened within or at the start boundary of the grouping
@@ -1035,7 +1043,7 @@ static MATH_RULES: &[&GroupingRule] = &[&CITES, &LIST, &ENUM, &TERMS];
 static TEXTUAL: GroupingRule = GroupingRule {
     priority: 3,
     tags: true,
-    effect: |content| {
+    effect: |content, _| {
         let elem = content.elem();
         // Note that `SymbolElem` converts into `TextElem` before textual show
         // rules run, and we apply textual rules to elements manually during
@@ -1061,7 +1069,7 @@ static TEXTUAL: GroupingRule = GroupingRule {
 static PAR: GroupingRule = GroupingRule {
     priority: 1,
     tags: true,
-    effect: |content| {
+    effect: |content, styles| {
         let elem = content.elem();
         if elem == TextElem::ELEM
             || elem == HElem::ELEM
@@ -1079,6 +1087,10 @@ static PAR: GroupingRule = GroupingRule {
             } else {
                 GroupingEffect::Neutral
             }
+        } else if styles.get(TargetElem::target) == Target::Docx
+            && docx_inline(content, styles)
+        {
+            GroupingEffect::Trigger
         } else {
             GroupingEffect::Interrupt
         }
@@ -1087,11 +1099,35 @@ static PAR: GroupingRule = GroupingRule {
     finish: finish_par,
 };
 
+/// DOCX preserves these elements as native inline objects until conversion.
+/// Keep them in their surrounding paragraph, including adjacent spaces.
+fn docx_inline(content: &Content, styles: StyleChain) -> bool {
+    content.is::<LinkElem>()
+        || content.is::<typst_library::visualize::ImageElem>()
+        || content.is::<DirectLinkElem>()
+        || content.is::<RefElem>()
+        || content.is::<CiteGroup>()
+        || content.is::<FootnoteElem>()
+        || content.is::<UnderlineElem>()
+        || content.is::<StrikeElem>()
+        || content.is::<OverlineElem>()
+        || content.is::<HighlightElem>()
+        || content.is::<SubElem>()
+        || content.is::<SuperElem>()
+        || content.is::<SmallcapsElem>()
+        || content
+            .to_packed::<RawElem>()
+            .is_some_and(|elem| !elem.block.get(styles))
+        || content
+            .to_packed::<EquationElem>()
+            .is_some_and(|elem| !elem.block.get(styles))
+}
+
 /// Collects `CiteElem`s into `CiteGroup`s.
 static CITES: GroupingRule = GroupingRule {
     priority: 2,
     tags: false,
-    effect: |content| {
+    effect: |content, _| {
         let elem = content.elem();
         if elem == CiteElem::ELEM {
             GroupingEffect::Trigger
@@ -1121,7 +1157,7 @@ const fn list_like_grouping<T: ListLike>() -> GroupingRule {
     GroupingRule {
         priority: 2,
         tags: false,
-        effect: |content| {
+        effect: |content, _| {
             let elem = content.elem();
             if elem == T::Item::ELEM {
                 GroupingEffect::Trigger
@@ -1192,8 +1228,9 @@ fn is_fully_inline_or_neutral(s: &State) -> bool {
         && !s.saw_parbreak
         && let [grouping] = s.groupings.as_slice()
         && std::ptr::eq(grouping.rule, &PAR)
-        && s.sink[..grouping.start].iter().all(|(c, _)| {
-            c.is::<TagElem>() || (grouping.rule.effect)(c) == GroupingEffect::Neutral
+        && s.sink[..grouping.start].iter().all(|(c, styles)| {
+            c.is::<TagElem>()
+                || (grouping.rule.effect)(c, *styles) == GroupingEffect::Neutral
         })
     {
         true

@@ -15,7 +15,7 @@ pub const FORMAT: Format = Format::new::<BundleFormat>()
 
 /// Registers show rules for bundle specific elements.
 pub fn register(rules: &mut NativeRuleMap) {
-    for target in [Target::Paged, Target::Html] {
+    for target in [Target::Paged, Target::Html, Target::Docx, Target::Xlsx] {
         rules.replace(target, DOCUMENT_UNSUPPORTED_RULE);
         rules.register(target, ASSET_UNSUPPORTED_RULE);
     }

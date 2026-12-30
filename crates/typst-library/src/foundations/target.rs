@@ -70,6 +70,10 @@ pub enum Target {
     Paged,
     /// The target that is used for HTML export.
     Html,
+    /// The target for editable Word documents.
+    Docx,
+    /// The target for Excel workbooks.
+    Xlsx,
     /// The target for _bundle_ export. This export target can produce multiple
     /// [documents]($document) and [assets]($asset) from a single Typst project.
     Bundle,
@@ -96,11 +100,13 @@ pub struct TargetElem {
 /// - `{"paged"}` in @pdf[PDF], @format.png[PNG], and
 ///   @format.svg[SVG] export, or within an @html.frame[HTML frame]
 /// - `{"html"}` in @html[HTML] export
+/// - `{"docx"}` in DOCX export
+/// - `{"xlsx"}` in XLSX export
 /// - `{"bundle"}` in @format.bundle[Bundle] export
 ///
 /// = When to use it <when-to-use-it>
 /// This function allows you to format your document properly across the paged,
-/// HTML, and multi file export targets. It should primarily be used in
+/// HTML, DOCX, XLSX, and multi-file export targets. It should primarily be used in
 /// templates and show rules, rather than directly in content. This way, the
 /// document's contents can be fully agnostic to the export target and content
 /// can be shared between different export targets.

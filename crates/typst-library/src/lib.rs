@@ -14,6 +14,7 @@ extern crate self as typst_library;
 
 pub mod diag;
 pub mod engine;
+pub mod excel;
 pub mod format;
 pub mod foundations;
 pub mod introspection;
@@ -287,6 +288,7 @@ impl FromIterator<Feature> for Features {
 #[non_exhaustive]
 pub enum Feature {
     Html,
+    Docx,
     Bundle,
     A11yExtras,
 }
@@ -294,7 +296,7 @@ pub enum Feature {
 impl Feature {
     /// Iterates over all available features.
     pub fn all() -> impl Iterator<Item = Self> {
-        [Self::Html, Self::Bundle, Self::A11yExtras].into_iter()
+        [Self::Html, Self::Docx, Self::Bundle, Self::A11yExtras].into_iter()
     }
 }
 
@@ -302,6 +304,7 @@ impl Display for Feature {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Feature::Html => "html",
+            Feature::Docx => "docx",
             Feature::Bundle => "bundle",
             Feature::A11yExtras => "a11y-extras",
         })
@@ -314,6 +317,7 @@ impl FromStr for Feature {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "html" => Ok(Self::Html),
+            "docx" => Ok(Self::Docx),
             "bundle" => Ok(Self::Bundle),
             "a11y-extras" => Ok(Self::A11yExtras),
             _ => Err(()),
@@ -377,6 +381,7 @@ fn global(formats: &[Format], math: Module, inputs: Dict) -> Module {
     self::introspection::define(&mut global);
     self::loading::define(&mut global);
     self::symbols::define(&mut global);
+    global.define("excel", self::excel::module());
     global.define("format", self::format::module(formats));
     global.define("math", math);
 

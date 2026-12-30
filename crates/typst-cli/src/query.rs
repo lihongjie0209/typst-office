@@ -12,9 +12,11 @@ use typst::introspection::{EmptyIntrospector, Introspector};
 use typst::routines::SpanMode;
 use typst::syntax::{Span, SyntaxMode};
 use typst_bundle::Bundle;
+use typst_docx::DocxDocument;
 use typst_eval::eval_string;
 use typst_html::HtmlDocument;
 use typst_layout::PagedDocument;
+use typst_xlsx::XlsxDocument;
 
 use crate::args::{Input, QueryCommand, Target};
 use crate::compile::print_diagnostics;
@@ -34,6 +36,10 @@ pub fn query(command: &'static QueryCommand) -> HintedStrResult<()> {
         Target::Paged => typst::compile::<PagedDocument>(&world)
             .map(|output| Box::new(output) as Box<dyn Output>),
         Target::Html => typst::compile::<HtmlDocument>(&world)
+            .map(|output| Box::new(output) as Box<dyn Output>),
+        Target::Docx => typst::compile::<DocxDocument>(&world)
+            .map(|output| Box::new(output) as Box<dyn Output>),
+        Target::Xlsx => typst::compile::<XlsxDocument>(&world)
             .map(|output| Box::new(output) as Box<dyn Output>),
         Target::Bundle => typst::compile::<Bundle>(&world)
             .map(|output| Box::new(output) as Box<dyn Output>),

@@ -5,9 +5,9 @@ use ecow::eco_format;
 use typst::diag::{FileResult, HintedStrResult, SourceResult, Warned, bail};
 use typst::engine::{Route, Sink};
 use typst::foundations::{
-    Bytes, Context, Datetime, Duration, Output, Scope, StyleChain, Value,
+    Bytes, Context, Datetime, Duration, Output, Scope, StyleChain, TargetElem, Value,
 };
-use typst::introspection::Introspector;
+use typst::introspection::{EmptyIntrospector, Introspector};
 use typst::routines::SpanMode;
 use typst::syntax::{
     FileId, RangeMapper, RootedPath, Source, Span, SyntaxMode, VirtualPath, VirtualRoot,
@@ -15,11 +15,13 @@ use typst::syntax::{
 use typst::text::{Font, FontBook};
 use typst::{Library, World};
 use typst_bundle::Bundle;
+use typst_docx::DocxDocument;
 use typst_eval::eval_string;
 use typst_html::HtmlDocument;
 use typst_kit::diagnostics::DiagnosticWorld;
 use typst_layout::PagedDocument;
 use typst_utils::LazyHash;
+use typst_xlsx::XlsxDocument;
 
 use crate::args::{
     self, EvalCommand, EvalSerializationFormat, SerializationFormat, Target,
@@ -64,11 +66,18 @@ pub fn eval(command: &'static EvalCommand) -> HintedStrResult<()> {
     // Compile the main file and get the introspector.
     let Warned { output, mut warnings } = match command.target {
         Target::Paged => typst::compile::<PagedDocument>(&world)
-            .map(|output| Box::new(output) as Box<dyn Output>),
+            .map(|output| Some(Box::new(output) as Box<dyn Output>)),
         Target::Html => typst::compile::<HtmlDocument>(&world)
-            .map(|output| Box::new(output) as Box<dyn Output>),
+            .map(|output| Some(Box::new(output) as Box<dyn Output>)),
+        Target::Docx => typst::compile::<DocxDocument>(&world)
+            .map(|output| Some(Box::new(output) as Box<dyn Output>)),
+        // An empty source is not a workbook. Standalone expressions need
+        // the target in their context but have no document to introspect.
+        Target::Xlsx if command.r#in.is_none() => Ok(None).into(),
+        Target::Xlsx => typst::compile::<XlsxDocument>(&world)
+            .map(|output| Some(Box::new(output) as Box<dyn Output>)),
         Target::Bundle => typst::compile::<Bundle>(&world)
-            .map(|output| Box::new(output) as Box<dyn Output>),
+            .map(|output| Some(Box::new(output) as Box<dyn Output>)),
     };
 
     match output {
@@ -84,7 +93,11 @@ pub fn eval(command: &'static EvalCommand) -> HintedStrResult<()> {
                 &command.expression,
                 &mut sink,
                 &expr_world,
-                output.introspector(),
+                output.as_deref().map_or(
+                    &EmptyIntrospector as &dyn Introspector,
+                    Output::introspector,
+                ),
+                command.target,
             );
             let errors = match &eval_result {
                 Err(errors) => {
@@ -135,6 +148,7 @@ fn evaluate_expression(
     sink: &mut Sink,
     world: &dyn World,
     introspector: &dyn Introspector,
+    target: Target,
 ) -> SourceResult<Value> {
     // Map spans to ranges in the string.
     let spans = SpanMode::Mapped {
@@ -143,13 +157,23 @@ fn evaluate_expression(
         mapper_error_span: Span::detached(),
     };
     let library = world.library();
+    let target = TargetElem::target
+        .set(match target {
+            Target::Paged => PagedDocument::target(),
+            Target::Html => HtmlDocument::target(),
+            Target::Docx => DocxDocument::target(),
+            Target::Xlsx => XlsxDocument::target(),
+            Target::Bundle => Bundle::target(),
+        })
+        .wrap();
+    let styles = StyleChain::new(&library.styles);
     eval_string(
         world.track(),
         library,
         introspector.track(),
         sink.track_mut(),
         Route::default().track(),
-        Context::new(None, Some(StyleChain::new(&library.styles))).track(),
+        Context::new(None, Some(styles.chain(&target))).track(),
         expression,
         spans,
         SyntaxMode::Code,

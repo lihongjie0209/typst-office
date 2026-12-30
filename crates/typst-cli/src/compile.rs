@@ -58,10 +58,12 @@ pub struct CompileConfig {
     pub fullscreen: bool,
     /// Path to input Typst file or stdin.
     pub input: Input,
-    /// Path to output file (PDF, PNG, SVG, or HTML).
+    /// Path to output file (PDF, PNG, SVG, HTML, DOCX, or XLSX).
     pub output: Output,
     /// The format of the output file.
     pub output_format: OutputFormat,
+    /// Reject Office files with compilation warnings.
+    pub office_strict: bool,
     /// Whether to make the serialized document pretty.
     pub pretty: Option<bool>,
     /// Which pages to export.
@@ -119,6 +121,8 @@ impl CompileConfig {
                 Some(ext) if ext.eq_ignore_ascii_case("png") => OutputFormat::Png,
                 Some(ext) if ext.eq_ignore_ascii_case("svg") => OutputFormat::Svg,
                 Some(ext) if ext.eq_ignore_ascii_case("html") => OutputFormat::Html,
+                Some(ext) if ext.eq_ignore_ascii_case("docx") => OutputFormat::Docx,
+                Some(ext) if ext.eq_ignore_ascii_case("xlsx") => OutputFormat::Xlsx,
                 _ => bail!(
                     "could not infer output format for path {}.\n\
                      consider providing the format manually with `--format/-f`",
@@ -139,10 +143,33 @@ impl CompileConfig {
                     OutputFormat::Png => "png",
                     OutputFormat::Svg => "svg",
                     OutputFormat::Html => "html",
+                    OutputFormat::Docx => "docx",
+                    OutputFormat::Xlsx => "xlsx",
                     OutputFormat::Bundle => "",
                 },
             ))
         });
+
+        if matches!(output_format, OutputFormat::Docx | OutputFormat::Xlsx) {
+            if let (Input::Path(source), Output::Path(dest)) = (&input, &output)
+                && (source == dest
+                    || source
+                        .canonicalize()
+                        .is_ok_and(|p| dest.canonicalize().ok() == Some(p)))
+            {
+                bail!("cannot overwrite the input file with an Office document");
+            }
+        } else if args.office_strict {
+            bail!("--office-strict requires DOCX or XLSX output");
+        }
+
+        if args.pages.is_some() {
+            match output_format {
+                OutputFormat::Docx => bail!("cannot use `--pages` with DOCX export"),
+                OutputFormat::Xlsx => bail!("cannot use `--pages` with XLSX export"),
+                _ => {}
+            }
+        }
 
         let pages = args.pages.as_ref().map(|export_ranges| {
             PageRanges::new(
@@ -256,6 +283,7 @@ impl CompileConfig {
             input,
             output,
             output_format,
+            office_strict: args.office_strict,
             pretty: args.pretty,
             pages,
             pdf_standards,
@@ -358,9 +386,63 @@ fn compile_and_export(
                 warnings,
             }
         }
+        OutputFormat::Docx => {
+            export_office(config, "DOCX", typst::compile(world), typst_docx::docx)
+        }
+        OutputFormat::Xlsx => {
+            export_office(config, "XLSX", typst::compile(world), typst_xlsx::xlsx)
+        }
         OutputFormat::Bundle => typst::compile::<Bundle>(world)
             .and_then(|bundle| export_bundle(bundle, config)),
     }
+}
+
+/// Compile and validate the whole package before replacing an existing file.
+fn export_office<T>(
+    config: &CompileConfig,
+    format: &str,
+    mut result: Warned<SourceResult<T>>,
+    encode: fn(&T) -> SourceResult<Vec<u8>>,
+) -> Warned<SourceResult<Vec<Output>>> {
+    if config.office_strict && result.output.is_ok() && !result.warnings.is_empty() {
+        for warning in result.warnings.make_mut() {
+            warning.severity = typst::diag::Severity::Error;
+        }
+        return Err(result.warnings).into();
+    }
+    result.and_then(|doc| {
+        let buffer = encode(&doc)?;
+        write_office(&config.output, &buffer)
+            .map_err(|err| eco_format!("failed to write {format} file ({err})"))
+            .at(Span::detached())?;
+        Ok(vec![config.output.clone()])
+    })
+}
+
+fn write_office(output: &Output, buffer: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+
+    let Output::Path(path) = output else {
+        return output.write(buffer);
+    };
+    // Use a sibling temporary file so persist can rename on the same filesystem.
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "expected a writable regular file",
+            ));
+        }
+        Ok(meta) => file.as_file().set_permissions(meta.permissions())?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    file.write_all(buffer)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// Export to HTML.
@@ -394,7 +476,10 @@ fn export_paged(
         OutputFormat::Svg => export_image(document, config, ImageExportFormat::Svg)
             .at(Span::detached())
             .into(),
-        OutputFormat::Html | OutputFormat::Bundle => unreachable!(),
+        OutputFormat::Html
+        | OutputFormat::Docx
+        | OutputFormat::Xlsx
+        | OutputFormat::Bundle => unreachable!(),
     }
 }
 

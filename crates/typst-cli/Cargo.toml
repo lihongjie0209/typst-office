@@ -20,6 +20,7 @@ doc = false
 [dependencies]
 typst = { workspace = true }
 typst-bundle = { workspace = true }
+typst-docx = { workspace = true }
 typst-eval = { workspace = true }
 typst-layout = { workspace = true }
 typst-html = { workspace = true }
@@ -29,6 +30,7 @@ typst-render = { workspace = true }
 typst-svg = { workspace = true }
 typst-timing = { workspace = true }
 typst-utils = { workspace = true, features = ["full"] }
+typst-xlsx = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["string"] }
 clap_complete = { workspace = true }
@@ -51,7 +53,7 @@ serde_yaml = { workspace = true }
 shell-escape = { workspace = true }
 sigpipe = { workspace = true }
 tar = { workspace = true }
-tempfile = { workspace = true, optional = true }
+tempfile = { workspace = true }
 toml = { workspace = true }
 xz2 = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
@@ -75,7 +77,6 @@ features = [
 typst-dev-assets = { workspace = true }
 image = { workspace = true }
 memchr = { workspace = true }
-tempfile = { workspace = true }
 
 [build-dependencies]
 clap = { workspace = true, features = ["string"] }
@@ -97,7 +98,7 @@ embedded-fonts = ["typst-kit/embedded-fonts"]
 http-server = ["typst-kit/http-server"]
 
 # Permits the CLI to update itself without a package manager.
-self-update = ["dep:self-replace", "dep:tempfile", "dep:xz2", "dep:zip"]
+self-update = ["dep:self-replace", "dep:xz2", "dep:zip"]
 
 # Whether to vendor OpenSSL. Not applicable to Windows and macOS builds.
 vendor-openssl = ["typst-kit/vendor-openssl"]

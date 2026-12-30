@@ -1049,10 +1049,15 @@ impl NativeRuleMap {
 
         let mut rules = Self { rules: IndexMap::default() };
 
-        for target in [Target::Paged, Target::Html, Target::Bundle] {
+        for target in
+            [Target::Paged, Target::Html, Target::Docx, Target::Xlsx, Target::Bundle]
+        {
             // ContextElem is as special as SequenceElem and StyledElem and
             // could, in theory, also be special cased in realization.
             rules.register(target, crate::foundations::CONTEXT_RULE);
+            if target != Target::Xlsx {
+                rules.register(target, crate::excel::WORKBOOK_UNSUPPORTED_RULE);
+            }
 
             // CounterDisplayElem only exists because the compiler can't
             // currently express the equivalent of `context
@@ -1066,7 +1071,7 @@ impl NativeRuleMap {
             rules.register(target, empty::<crate::model::PrefixInfo>());
         }
 
-        for target in [Target::Paged, Target::Html] {
+        for target in [Target::Paged, Target::Html, Target::Docx, Target::Xlsx] {
             rules.register(target, crate::model::DOCUMENT_UNSUPPORTED_RULE);
         }
 

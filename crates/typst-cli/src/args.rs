@@ -349,8 +349,8 @@ pub struct CompileArgs {
     #[clap(value_parser = input_value_parser(), value_hint = ValueHint::FilePath)]
     pub input: Input,
 
-    /// Path to output file (PDF, PNG, SVG, or HTML). Use `-` to write output to
-    /// stdout.
+    /// Path to output file (PDF, PNG, SVG, HTML, DOCX, or XLSX). Use `-` to write
+    /// output to stdout.
     ///
     /// For output formats emitting one file per page (PNG & SVG), a page number
     /// template must be present if the source document renders to multiple
@@ -368,6 +368,10 @@ pub struct CompileArgs {
     #[arg(long = "format", short = 'f')]
     pub format: Option<OutputFormat>,
 
+    /// Fail before writing DOCX or XLSX output if compilation emits any warnings.
+    #[arg(long)]
+    pub office_strict: bool,
+
     /// World arguments.
     #[clap(flatten)]
     pub world: WorldArgs,
@@ -375,8 +379,7 @@ pub struct CompileArgs {
     /// Whether to pretty-print produced output.
     ///
     /// This formats the output in a more human-readable, but less
-    /// space-efficient way. Affects HTML, SVG, and PDF export, but not PNG
-    /// export.
+    /// space-efficient way. Affects HTML, SVG, and PDF export.
     #[arg(
         long = "pretty",
         default_missing_value = "true",
@@ -394,7 +397,7 @@ pub struct CompileArgs {
     ///
     /// Page numbers are one-indexed and correspond to physical page numbers in
     /// the document (therefore not being affected by the document's page
-    /// counter).
+    /// counter). DOCX and XLSX exports do not support page ranges.
     #[arg(long = "pages", value_delimiter = ',')]
     pub pages: Option<Vec<Pages>>,
 
@@ -673,6 +676,8 @@ pub enum OutputFormat {
     Png,
     Svg,
     Html,
+    Docx,
+    Xlsx,
     Bundle,
 }
 
@@ -707,6 +712,10 @@ pub enum Target {
     Paged,
     /// HTML.
     Html,
+    /// DOCX.
+    Docx,
+    /// XLSX.
+    Xlsx,
     /// Bundle.
     Bundle,
 }
@@ -727,6 +736,8 @@ display_possible_values!(DiagnosticFormat);
 #[derive(Debug, Copy, Clone, Eq, PartialEq, ValueEnum, Serialize)]
 pub enum Feature {
     Html,
+    /// Accepted for compatibility. DOCX export is always enabled.
+    Docx,
     Bundle,
     A11yExtras,
 }

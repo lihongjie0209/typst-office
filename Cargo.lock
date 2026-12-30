@@ -2505,6 +2505,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust_xlsxwriter"
+version = "0.99.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34f2d2cda7223168a14fb86bc7411dbc3379bd7d49749ecc53b91ed98585b6b0"
+dependencies = [
+ "zip",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3204,6 +3213,7 @@ dependencies = [
  "ecow",
  "rustc-hash",
  "typst-bundle",
+ "typst-docx",
  "typst-eval",
  "typst-html",
  "typst-layout",
@@ -3282,6 +3292,7 @@ dependencies = [
  "typst",
  "typst-bundle",
  "typst-dev-assets",
+ "typst-docx",
  "typst-eval",
  "typst-html",
  "typst-kit",
@@ -3292,6 +3303,7 @@ dependencies = [
  "typst-svg",
  "typst-timing",
  "typst-utils",
+ "typst-xlsx",
  "xz2",
  "zip",
 ]
@@ -3338,6 +3350,20 @@ dependencies = [
  "unicode-segmentation",
  "unicode_names2",
  "unscanny",
+]
+
+[[package]]
+name = "typst-docx"
+version = "0.15.1"
+dependencies = [
+ "comemo",
+ "ecow",
+ "typst-layout",
+ "typst-library",
+ "typst-render",
+ "typst-syntax",
+ "xmlwriter",
+ "zip",
 ]
 
 [[package]]
@@ -3744,6 +3770,15 @@ dependencies = [
  "smallvec",
  "thin-vec",
  "unicode-math-class",
+]
+
+[[package]]
+name = "typst-xlsx"
+version = "0.15.1"
+dependencies = [
+ "rust_xlsxwriter",
+ "typst-library",
+ "typst-syntax",
 ]
 
 [[package]]
@@ -4446,9 +4481,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.0.0"
+version = "8.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79b32dd4ad3aca14ae109f8cce0495ac1c57f6f4f00ad459a40e582f89440d97"
+checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
 dependencies = [
  "crc32fast",
  "flate2",

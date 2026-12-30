@@ -1,0 +1,50 @@
+use typst_library::foundations::Label;
+use typst_library::introspection::{Location, Tag};
+use typst_syntax::Span;
+
+#[derive(Debug, Clone)]
+pub(crate) enum Node {
+    Tag(Tag),
+    Page(Box<crate::encode::running::Section>),
+    Image(crate::image::Image),
+    Equation(typst_library::foundations::Content),
+    Table { headers: usize, columns: crate::table::Columns, rows: Vec<Vec<Cell>> },
+    Paragraph { heading: Option<usize>, body: Vec<Node> },
+    Text(String, RunStyle),
+    Footnote { label: Option<Label>, body: Vec<Node> },
+    NoteRef { target: Label, span: Span },
+    Linebreak,
+    Pagebreak,
+    List { ordered: bool, items: Vec<Vec<Node>> },
+    Link { url: String, body: Vec<Node> },
+    InternalLink { dest: Location, body: Vec<Node> },
+    Outline { depth: Option<usize>, entries: Vec<OutlineEntry> },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OutlineEntry {
+    pub dest: Location,
+    pub level: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RunStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub size_pt: Option<f64>,
+    pub font: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Cell {
+    pub style: crate::table::CellStyle,
+    pub body: Vec<Node>,
+    pub colspan: usize,
+    /// Restart or continue a vertical merge, if any.
+    pub merge: Option<bool>,
+}

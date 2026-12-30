@@ -1,3 +1,14 @@
+# Typst Office
+
+[![Office builds](https://github.com/lihongjie0209/typst-office/actions/workflows/office.yml/badge.svg)](https://github.com/lihongjie0209/typst-office/actions/workflows/office.yml)
+
+This community fork adds editable Word documents and Excel workbooks to Typst.
+[Download a release](https://github.com/lihongjie0209/typst-office/releases) ·
+[Usage and limitations](OFFICE.md) · [Word](crates/typst-docx/README.md) ·
+[Excel](crates/typst-xlsx/README.md) · [SDK validation](tests/openxml/README.md)
+
+The following documentation describes upstream Typst.
+
 <h1 align="center">
   <img alt="Typst" src="https://user-images.githubusercontent.com/17899797/226108480-722b770e-6313-40d7-84f2-26bebb55a281.png">
 </h1>

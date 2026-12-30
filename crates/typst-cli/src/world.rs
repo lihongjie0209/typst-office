@@ -360,6 +360,7 @@ impl From<Feature> for typst::Feature {
     fn from(feature: Feature) -> Self {
         match feature {
             Feature::Html => typst::Feature::Html,
+            Feature::Docx => typst::Feature::Docx,
             Feature::Bundle => typst::Feature::Bundle,
             Feature::A11yExtras => typst::Feature::A11yExtras,
         }

@@ -1,0 +1,254 @@
+//! Per-section running text. Word paginates the document, so the two counter
+//! slots of a page numbering pattern must remain live Word fields.
+use typst_library::diag::{SourceResult, warning};
+use typst_library::engine::Engine;
+use typst_library::foundations::{
+    Content, Resolve, SequenceElem, Smart, StyleChain, StyledElem,
+};
+use typst_library::layout::{AlignElem, FixedAlignment, OuterVAlignment, PageElem};
+use typst_library::model::{EmphElem, Numbering, ParbreakElem, StrongElem};
+use typst_library::text::{LinebreakElem, SpaceElem, TextElem};
+use typst_library::visualize::Paint;
+use typst_syntax::Span;
+use xmlwriter::XmlWriter;
+
+use super::{WORD, run, val, xml};
+use crate::{Node, RunStyle, page::Page};
+
+const KINDS: [&str; 2] = ["header", "footer"];
+
+#[derive(Clone, Debug)]
+pub(crate) struct Section {
+    pub page: Page,
+    parts: [Option<String>; 2],
+}
+
+/// The effective settings, independent of the Word relationship IDs.
+#[derive(Clone, Debug, PartialEq)]
+enum Source {
+    Text(Content),
+    Number(Numbering, FixedAlignment),
+}
+
+#[derive(Default)]
+pub(crate) struct Sections {
+    previous: Option<(Page, [Option<Source>; 2])>,
+    ids: [usize; 2],
+}
+
+impl Sections {
+    pub fn start(
+        &mut self,
+        engine: &mut Engine,
+        styles: StyleChain,
+        span: Span,
+    ) -> SourceResult<Option<Node>> {
+        let mut page = Page::new(styles);
+        let align = styles.get(PageElem::number_align);
+        let at_top = matches!(align.y(), Some(OuterVAlignment::Top));
+        let source = |text: &Smart<Option<Content>>, top: bool| match text {
+            Smart::Custom(value) => value.clone().map(Source::Text),
+            Smart::Auto if top == at_top => {
+                let numbering = styles.get_cloned(PageElem::numbering)?;
+                let horizontal = align.x().unwrap_or_default().resolve(styles);
+                Some(Source::Number(numbering, horizontal))
+            }
+            Smart::Auto => None,
+        };
+        let sources = [
+            source(styles.get_ref(PageElem::header), true),
+            source(styles.get_ref(PageElem::footer), false),
+        ];
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|(p, s)| *p == page && *s == sources)
+        {
+            return Ok(None);
+        }
+
+        page.validate(span)?;
+
+        // Omitting a reference inherits the previous section's running text.
+        // Emit an explicit empty part when clearing a previous header/footer.
+        let parts = std::array::from_fn(|i| {
+            let before = self.previous.as_ref().and_then(|(_, s)| s[i].as_ref());
+            let after = sources[i].as_ref();
+            if before == after {
+                if self.ids[i] > 0 {
+                    page.running[i] = Some(self.ids[i]);
+                }
+                return None;
+            }
+            self.ids[i] += 1;
+            page.running[i] = Some(self.ids[i]);
+            Some(render(engine, span, i, after))
+        });
+        let output = Section { page, parts };
+        page.running = [None; 2];
+        self.previous = Some((page, sources));
+        Ok(Some(Node::Page(Box::new(output))))
+    }
+}
+
+pub(crate) fn parts(
+    nodes: &[Node],
+) -> impl Iterator<Item = (&'static str, String, &str)> {
+    nodes
+        .iter()
+        .filter_map(|node| match node {
+            Node::Page(section) => Some(section),
+            _ => None,
+        })
+        .flat_map(|section| {
+            section.parts.iter().enumerate().filter_map(move |(i, part)| {
+                let kind = KINDS[i];
+                let id = section.page.running[i]?;
+                Some((kind, format!("{kind}{id}"), part.as_deref()?))
+            })
+        })
+}
+
+pub(crate) fn references(w: &mut XmlWriter, ids: [Option<usize>; 2]) {
+    for (i, id) in ids.into_iter().enumerate() {
+        if let Some(id) = id {
+            w.start_element(if i == 0 {
+                "w:headerReference"
+            } else {
+                "w:footerReference"
+            });
+            w.write_attribute("w:type", "default");
+            w.write_attribute_fmt("r:id", format_args!("{}{id}", KINDS[i]));
+            w.end_element();
+        }
+    }
+}
+
+fn render(engine: &mut Engine, span: Span, i: usize, source: Option<&Source>) -> String {
+    let mut w = xml(if i == 0 { "w:hdr" } else { "w:ftr" }, WORD);
+    w.start_element("w:p");
+    let normal = RunStyle::default();
+    match source {
+        Some(Source::Text(body)) => {
+            let mut body = body;
+            if let Some(aligned) = body.to_packed::<AlignElem>() {
+                let styles = StyleChain::default();
+                let x = aligned.alignment.get(styles).x().unwrap_or_default();
+                alignment(&mut w, x.resolve(styles));
+                body = &aligned.body;
+            }
+            text(&mut w, engine, body, &normal, 0);
+        }
+        Some(Source::Number(Numbering::Pattern(pattern), align)) => {
+            alignment(&mut w, *align);
+            for (index, (prefix, system)) in pattern.pieces.iter().take(2).enumerate() {
+                run(&mut w, prefix, &normal, false);
+                let format = match system.shorthand() {
+                    Some("1") => "",
+                    Some("i") => " \\* roman",
+                    Some("I") => " \\* ROMAN",
+                    Some("a") => " \\* alphabetic",
+                    Some("A") => " \\* ALPHABETIC",
+                    _ => {
+                        engine.sink.warn(warning!(span, "unsupported page numeral system in DOCX, using decimal numbers"));
+                        ""
+                    }
+                };
+                field(&mut w, if index == 0 { "PAGE" } else { "NUMPAGES" }, format);
+            }
+            run(&mut w, &pattern.suffix, &normal, false);
+        }
+        Some(Source::Number(Numbering::Func(_), _)) => {
+            engine.sink.warn(warning!(span, "custom page numbering functions are unsupported in DOCX"; hint: "use a page numbering pattern such as \"1 / 1\""));
+        }
+        None => {}
+    }
+    w.end_document()
+}
+
+fn alignment(w: &mut XmlWriter, align: FixedAlignment) {
+    w.start_element("w:pPr");
+    val(
+        w,
+        "w:jc",
+        match align {
+            FixedAlignment::Start => "left",
+            FixedAlignment::Center => "center",
+            FixedAlignment::End => "right",
+        },
+    );
+    w.end_element();
+}
+
+/// Support literal running text without evaluating page-dependent expressions
+/// using fabricated page numbers.
+fn text(
+    w: &mut XmlWriter,
+    engine: &mut Engine,
+    c: &Content,
+    style: &RunStyle,
+    depth: usize,
+) {
+    if depth >= 128 {
+        engine
+            .sink
+            .warn(warning!(c.span(), "DOCX running text nesting limit exceeded"));
+    } else if let Some(seq) = c.to_packed::<SequenceElem>() {
+        for child in &seq.children {
+            text(w, engine, child, style, depth + 1);
+        }
+    } else if let Some(elem) = c.to_packed::<TextElem>() {
+        run(w, &elem.text, style, false);
+    } else if c.is::<SpaceElem>() {
+        run(w, " ", style, false);
+    } else if c.is::<LinebreakElem>() || c.is::<ParbreakElem>() {
+        run(w, "\n", style, false);
+    } else if let Some(elem) = c.to_packed::<StrongElem>() {
+        text(w, engine, &elem.body, &RunStyle { bold: true, ..style.clone() }, depth + 1);
+    } else if let Some(elem) = c.to_packed::<EmphElem>() {
+        text(
+            w,
+            engine,
+            &elem.body,
+            &RunStyle { italic: true, ..style.clone() },
+            depth + 1,
+        );
+    } else if let Some(elem) = c.to_packed::<StyledElem>() {
+        let styles = StyleChain::new(&elem.styles);
+        let mut style = style.clone();
+        if styles.has(TextElem::size) {
+            style.size_pt = Some(styles.resolve(TextElem::size).to_pt());
+        }
+        if styles.has(TextElem::fill)
+            && let Paint::Solid(color) = styles.get_ref(TextElem::fill)
+        {
+            style.color = Some(color.to_hex()[1..7].to_ascii_uppercase());
+        }
+        text(w, engine, &elem.child, &style, depth + 1);
+    } else {
+        engine.sink.warn(warning!(c.span(), "unsupported {} in DOCX running text", c.elem().name(); hint: "use static running text or configure page numbering through page(numbering: \"1 / 1\")"));
+    }
+}
+
+fn field(w: &mut XmlWriter, name: &str, format: &str) {
+    let marker = |w: &mut XmlWriter, kind: &str| {
+        w.start_element("w:r");
+        w.start_element("w:fldChar");
+        w.write_attribute("w:fldCharType", kind);
+        if kind == "begin" {
+            w.write_attribute("w:dirty", "true");
+        }
+        w.end_element();
+        w.end_element();
+    };
+    marker(w, "begin");
+    w.start_element("w:r");
+    w.start_element("w:instrText");
+    w.write_attribute("xml:space", "preserve");
+    w.write_text(&format!(" {name}{format} "));
+    w.end_element();
+    w.end_element();
+    marker(w, "separate");
+    run(w, "1", &RunStyle::default(), false);
+    marker(w, "end");
+}

@@ -14,7 +14,7 @@ use unicode_math_class::MathClass;
 
 use crate::diag::{At, HintedStrResult, HintedString, SourceResult, StrResult};
 use crate::foundations::{
-    Fold, NativeElement, Packed, Repr, Str, Type, Value, array, repr,
+    Array, Fold, NativeElement, Packed, Repr, Str, Type, Value, array, repr,
 };
 
 /// Determine details of a type.
@@ -426,6 +426,10 @@ pub trait Container {
 
 impl<T> Container for Option<T> {
     type Inner = T;
+}
+
+impl Container for Array {
+    type Inner = Value;
 }
 
 impl<T> Container for Vec<T> {

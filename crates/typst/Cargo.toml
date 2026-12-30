@@ -13,6 +13,7 @@ license = { workspace = true }
 readme = { workspace = true }
 
 [dependencies]
+typst-docx = { workspace = true }
 typst-eval = { workspace = true }
 typst-html = { workspace = true }
 typst-layout = { workspace = true }
