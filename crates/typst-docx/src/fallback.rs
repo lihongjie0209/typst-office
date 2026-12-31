@@ -8,7 +8,7 @@ use typst_library::foundations::{Content, Smart, StyleChain, Target, TargetElem}
 use typst_library::introspection::Locator;
 use typst_library::layout::{
     Abs, Axes, BlockBody, BlockElem, BoxElem, Frame, FrameItem, PlaceElem, Point, Rect,
-    Region, RotateElem, ScaleElem, SkewElem, Transform,
+    Region, RotateElem, ScaleElem, Size, SkewElem, Transform,
 };
 use typst_library::math::EquationElem;
 use typst_library::visualize::{
@@ -20,7 +20,6 @@ use typst_syntax::Span;
 
 use crate::Node;
 use crate::image::Image;
-use crate::page::Page;
 
 /// Called only after native image and Office Math conversion have declined.
 pub fn needed(child: &Content, styles: StyleChain) -> bool {
@@ -64,9 +63,9 @@ pub fn render(
     child: &Content,
     styles: StyleChain,
     locator: Locator,
+    area: Size,
 ) -> SourceResult<Node> {
     let span = child.span();
-    let area = Page::new(styles).area();
     if !area.all(|v| v.to_pt().is_finite() && *v > Abs::zero()) {
         bail!(span, "DOCX graphics require a positive, finite page area");
     }

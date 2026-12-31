@@ -3,7 +3,9 @@
 use comemo::Track;
 use typst_library::World;
 use typst_library::diag::{At, SourceResult, bail, warning};
-use typst_library::docx::{DocxFloatElem, SectionElem, StyleElem, TemplateElem};
+use typst_library::docx::{
+    DocxFloatElem, DocxTextboxElem, SectionElem, StyleElem, TemplateElem,
+};
 use typst_library::engine::Engine;
 use typst_library::format::DocumentFormatOptions;
 use typst_library::foundations::{
@@ -14,7 +16,8 @@ use typst_library::introspection::{
 };
 use typst_library::layout::resolve::{CellGrid, Entry};
 use typst_library::layout::{
-    BlockBody, BlockElem, BoxElem, HElem, OuterVAlignment, PageElem, PagebreakElem,
+    BlockBody, BlockElem, BoxElem, ColbreakElem, HElem, OuterVAlignment, PageElem,
+    PagebreakElem, Size,
 };
 use typst_library::loading::Load;
 use typst_library::math::EquationElem;
@@ -67,10 +70,23 @@ pub(crate) fn convert(
 #[derive(Default, Copy, Clone)]
 struct Format {
     heading: bool,
+    textbox: bool,
     underline: bool,
     strike: bool,
     code: bool,
     available: Option<typst_library::layout::Abs>,
+}
+
+impl Format {
+    /// Resolve relative widths against the current table cell, falling
+    /// back to the width of a single text column outside tables.
+    fn area(self, styles: StyleChain) -> Size {
+        let mut area = crate::page::Page::new(styles).area();
+        if let Some(width) = self.available {
+            area.x = width;
+        }
+        area
+    }
 }
 
 struct Converter<'a, 'b> {
@@ -195,9 +211,7 @@ impl Converter<'_, '_> {
         format: Format,
     ) -> SourceResult<Node> {
         let count = grid.non_gutter_column_count();
-        let available = format
-            .available
-            .unwrap_or_else(|| crate::page::Page::new(styles).area().x);
+        let available = format.area(styles).x;
         let layout = crate::table::TableLayout::new(grid, styles, available);
         let mut rows = Vec::with_capacity(grid.non_gutter_row_count());
         for (y, entries) in grid.entries.chunks(count).enumerate() {
@@ -312,6 +326,11 @@ impl Converter<'_, '_> {
         out: &mut Vec<Node>,
     ) -> SourceResult<()> {
         let span = child.span();
+        // Check before normal conversion can flatten an unsupported element
+        // into plain text or an image and lose its semantics.
+        if format.textbox && !crate::encode::textbox::supported(child, styles) {
+            bail!(span, "docx.textbox expects only formatted text and line breaks");
+        }
         if let Some(elem) = child.to_packed::<TagElem>() {
             out.push(Node::Tag(elem.tag.clone()));
         } else if let Some(elem) = child.to_packed::<StyleElem>() {
@@ -429,6 +448,22 @@ impl Converter<'_, '_> {
             if !elem.weak.get(styles) {
                 out.push(Node::Pagebreak);
             }
+        } else if let Some(elem) = child.to_packed::<ColbreakElem>() {
+            // Word handles overflow from the last column. A weak break
+            // should not create an empty column at a known boundary.
+            if elem.weak.get(styles)
+                && matches!(
+                    out.iter().rev().find(|n| !matches!(n, Node::Tag(_))),
+                    None | Some(Node::Page(_) | Node::Pagebreak | Node::Colbreak)
+                )
+            {
+                return Ok(());
+            }
+            out.push(if styles.get(PageElem::columns).get() == 1 {
+                Node::Pagebreak
+            } else {
+                Node::Colbreak
+            });
         } else if child.is::<LinebreakElem>() {
             self.previous = None;
             out.push(Node::Linebreak);
@@ -575,6 +610,22 @@ impl Converter<'_, '_> {
                 }
             }
             out.push(Node::InternalLink { dest: elem.loc, body });
+        } else if let Some(elem) = child.to_packed::<DocxTextboxElem>() {
+            if self.in_note {
+                bail!(span, "docx.textbox is not supported in footnotes");
+            }
+            let quoter = std::mem::replace(&mut self.quoter, SmartQuoter::new());
+            let previous = self.previous.take();
+            let body = self.inline(
+                &elem.body,
+                styles,
+                Format { textbox: true, heading: false, ..format },
+            )?;
+            self.quoter = quoter;
+            self.previous = previous;
+            out.push(Node::Textbox(crate::encode::textbox::Textbox::new(
+                elem, styles, body,
+            )?));
         } else if let Some(elem) = child.to_packed::<DocxFloatElem>() {
             if self.in_note {
                 bail!(span, "docx.float is not supported in footnotes");
@@ -610,7 +661,7 @@ impl Converter<'_, '_> {
             }
             out.extend(nodes);
         } else if let Some(elem) = child.to_packed::<ImageElem>()
-            && let Some(image) = crate::image::image(elem, styles)
+            && let Some(image) = crate::image::image(elem, styles, format.area(styles))
         {
             out.push(Node::Image(image));
         } else if let Some(elem) = child.to_packed::<EquationElem>()
@@ -629,7 +680,13 @@ impl Converter<'_, '_> {
             }
         } else if crate::fallback::needed(child, styles) {
             let locator = self.locator.next(&span);
-            out.push(crate::fallback::render(self.engine, child, styles, locator)?);
+            out.push(crate::fallback::render(
+                self.engine,
+                child,
+                styles,
+                locator,
+                format.area(styles),
+            )?);
         } else if let Some(elem) = child.to_packed::<TableElem>() {
             out.push(self.table(elem.grid.as_ref().unwrap(), styles, format)?);
         } else if let Some(elem) = child.to_packed::<ListElem>() {

@@ -3,7 +3,7 @@
 use crate::foundations::{
     Cast, Content, Module, Scope, ShowFn, Smart, Str, Target, TargetElem, elem,
 };
-use crate::layout::Length;
+use crate::layout::{Abs, Length};
 use crate::loading::DataSource;
 
 /// Word template and named paragraph style directives.
@@ -14,6 +14,7 @@ pub(super) fn module() -> Module {
     scope.define_elem::<StyleElem>();
     scope.define_elem::<DocxParElem>();
     scope.define_elem::<DocxFloatElem>();
+    scope.define_elem::<DocxTextboxElem>();
     Module::new("docx", scope)
 }
 
@@ -76,16 +77,44 @@ pub struct DocxFloatElem {
     pub body: Content,
 }
 
-/// How text flows around a floating picture in Word.
+/// Anchor an editable, fixed-size text box to the paragraph in Word.
+/// Other targets retain the body in the normal flow. Allow enough height for
+/// the text because Word can clip content that exceeds the box.
+///
+/// For example, `#docx.textbox(width: 160pt, height: 45pt)[*Important*]`
+/// creates a movable box with bold text.
+#[elem(name = "textbox", title = "Word Text Box", since = "unreleased")]
+pub struct DocxTextboxElem {
+    /// Width of the box.
+    #[default(Abs::pt(160.0).into())]
+    pub width: Length,
+    /// Height of the box.
+    #[default(Abs::pt(45.0).into())]
+    pub height: Length,
+    /// Horizontal offset from the left margin. Positive values move right.
+    #[default]
+    pub x: Length,
+    /// Vertical offset from the paragraph. Positive values move down.
+    #[default]
+    pub y: Length,
+    /// How surrounding text flows around the box.
+    #[default(FloatWrap::Square)]
+    pub wrap: FloatWrap,
+    /// Formatted inline text and explicit line breaks.
+    #[required]
+    pub body: Content,
+}
+
+/// How text flows around a floating object in Word.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Cast)]
 pub enum FloatWrap {
-    /// Flow on both sides of the picture's bounding rectangle.
+    /// Flow on both sides of the object's bounding rectangle.
     Square,
-    /// Put the picture in front of text without wrapping.
+    /// Put the object in front of text without wrapping.
     None,
-    /// Allow text above and below the picture only.
+    /// Allow text above and below the object only.
     TopBottom,
-    /// Put the picture behind text without wrapping.
+    /// Put the object behind text without wrapping.
     Behind,
 }
 

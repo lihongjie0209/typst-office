@@ -1,4 +1,4 @@
-// Reusable building blocks for a report and a printable workbook.
+// Demo helpers for memo.typ and metrics.typ. Each application owns its layout and rules.
 #import "theme.typ": primary, ink
 
 #let memo(title, body) = {

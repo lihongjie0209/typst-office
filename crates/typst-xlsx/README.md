@@ -213,7 +213,7 @@ that computes the ranges from a variable number of data records.
 The pivot occupies a dedicated sheet. The source is a named table in the
 same workbook. Select the row and value columns by their exact display
 titles. Each column must contain either nonempty text or numbers throughout.
-Group by one text column and aggregate numeric columns with `sum` (default),
+Group by text fields and aggregate numeric columns with `sum` (default),
 `count`, `min`, `max` or `average`. The grand average uses all records. Group labels
 differing only by case are rejected. Refresh in Excel after editing the
 source table. The file contains the underlying data in its pivot cache.
@@ -244,6 +244,26 @@ The optional report filter uses one other text column and starts with all
 items selected. Multiple measures appear side by side. See
 `tests/office-code/metrics.typ`. A pivot allows at most 2,000,000
 record-measure pairs and 500,000 group-measure results.
+
+### Multiple row and column fields
+
+For example, `excel.pivot("Summary", source: "Orders", rows: ("Area", "City"),
+columns: ("Year", "Category"), values: "Amount")` creates an editable
+cross-tabulation. Use one to four distinct text fields per axis. Omit
+`columns` for a row hierarchy alone. Multiple row fields or a column axis
+require one measure. A separate report filter is optional. Blank cells
+indicate missing combinations. Grand totals use the original records,
+including when computing averages. Intermediate subtotals are disabled.
+The initial grid is limited to 500,000 cells including headers and totals.
+See `tests/xlsx/matrix.typ`.
+
+## Links and notes
+
+Use `excel.cell("Typst", link: "https://typst.app/", note: "Project site")`.
+Only explicit links on nonempty text cells create hyperlinks. Supported
+prefixes are `https://`, `http://` and `mailto:`. A plain URL remains text.
+Both `excel.cell` and `excel.formula` accept a plain text `note` of up to
+32,713 UTF-16 units. Excel displays these as classic notes.
 
 ## Protected input sheets
 

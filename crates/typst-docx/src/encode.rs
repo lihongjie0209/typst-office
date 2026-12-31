@@ -4,6 +4,7 @@ mod captions;
 pub(crate) mod headings;
 mod notes;
 pub(crate) mod running;
+pub(crate) mod textbox;
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -86,6 +87,7 @@ fn package(
         bookmarks: HashMap::new(),
         links: 0,
         images: vec![],
+        drawings: 0,
         page: None,
         paragraph: false,
         needs_paragraph: true,
@@ -354,6 +356,7 @@ struct Body {
     bookmarks: HashMap<Location, usize>,
     links: usize,
     images: Vec<crate::image::Image>,
+    drawings: usize,
     page: Option<crate::page::Page>,
     paragraph: bool,
     needs_paragraph: bool,
@@ -417,6 +420,13 @@ impl Body {
                     self.paragraph(None, depth, number);
                     crate::math::write(&mut self.doc, body);
                 }
+                Node::Textbox(textbox) => {
+                    self.paragraph(None, depth, number);
+                    self.drawings += 1;
+                    self.doc.start_element("w:r");
+                    textbox.write(&mut self.doc, self.drawings);
+                    self.doc.end_element();
+                }
                 Node::Image(image) => {
                     self.paragraph(None, depth, number);
                     self.images.push(image.clone());
@@ -431,7 +441,8 @@ impl Body {
                         link.start(&mut self.doc);
                     }
                     self.doc.start_element("w:r");
-                    image.write(&mut self.doc, id);
+                    self.drawings += 1;
+                    image.write(&mut self.doc, self.drawings, id);
                     self.doc.end_element();
                     if link.is_some() {
                         self.doc.end_element();
@@ -528,12 +539,14 @@ impl Body {
                     self.paragraph(None, depth, number);
                     self.note_reference(*target);
                 }
-                Node::Linebreak | Node::Pagebreak => {
+                Node::Linebreak | Node::Pagebreak | Node::Colbreak => {
                     self.paragraph(None, depth, number);
                     self.doc.start_element("w:r");
                     self.doc.start_element("w:br");
                     if matches!(node, Node::Pagebreak) {
                         self.doc.write_attribute("w:type", "page");
+                    } else if matches!(node, Node::Colbreak) {
+                        self.doc.write_attribute("w:type", "column");
                     }
                     self.doc.end_element();
                     self.doc.end_element();

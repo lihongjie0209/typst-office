@@ -179,38 +179,85 @@ fn cache_xml(p: &Pivot) -> (String, String) {
 }
 
 /// Both row and page fields reference shared cache values in first-seen order.
-fn axis_field(xml: &mut String, axis: &str, count: usize) {
-    write!(xml, r#"<pivotField axis="{axis}" compact="0" outline="0" showAll="0"><items count="{}">"#,count+1).unwrap();
+fn axis_field(xml: &mut String, axis: &str, count: usize, subtotal: bool) {
+    let attr = if subtotal { "" } else { r#" defaultSubtotal="0""# };
+    write!(xml, r#"<pivotField axis="{axis}" compact="0" outline="0" showAll="0"{attr}><items count="{}">"#,count+usize::from(subtotal)).unwrap();
     for i in 0..count {
         write!(xml, r#"<item x="{i}"/>"#).unwrap();
     }
-    xml.push_str(r#"<item t="default"/></items></pivotField>"#);
+    if subtotal {
+        xml.push_str(r#"<item t="default"/>"#);
+    }
+    xml.push_str("</items></pivotField>");
+}
+
+/// Excel stores only the suffix of each key after the common prefix.
+fn matrix_axis(xml: &mut String, axis: &str, fields: &[usize], keys: &[Vec<usize>]) {
+    if fields.is_empty() {
+        xml.push_str(r#"<colItems count="1"><i/></colItems>"#);
+        return;
+    }
+    write!(xml, r#"<{axis}Fields count="{}">"#, fields.len()).unwrap();
+    for field in fields {
+        write!(xml, r#"<field x="{field}"/>"#).unwrap();
+    }
+    write!(xml, r#"</{axis}Fields><{axis}Items count="{}">"#, keys.len() + 1).unwrap();
+    let mut previous: &[usize] = &[];
+    for key in keys {
+        let prefix = previous.iter().zip(key).take_while(|(a, b)| a == b).count();
+        if prefix == 0 {
+            xml.push_str("<i>");
+        } else {
+            write!(xml, r#"<i r="{prefix}">"#).unwrap();
+        }
+        for item in &key[prefix..] {
+            write!(xml, r#"<x v="{item}"/>"#).unwrap();
+        }
+        xml.push_str("</i>");
+        previous = key;
+    }
+    write!(xml, r#"<i t="grand"><x/></i></{axis}Items>"#).unwrap();
 }
 
 fn table_xml(p: &Pivot, id: usize) -> String {
-    let n = p.groups.len();
     let count = p.measures.len();
     // Keep one blank row between the report filter and pivot. With more than
     // one measure, Excel places its synthetic Values field above the captions.
     let top = if p.filter.is_some() { 3 } else { 1 };
-    let depth = if count > 1 { 2 } else { 1 };
-    let end =
-        rust_xlsxwriter::row_col_to_cell((top + depth + n - 1) as u32, count as u16);
+    let (n, depth, leading, last) = if let Some(m) = &p.matrix {
+        (
+            m.row_keys.len(),
+            1 + m.col_fields.len(),
+            m.row_fields.len(),
+            m.row_fields.len() + m.col_keys.len(),
+        )
+    } else {
+        (p.groups.len(), if count > 1 { 2 } else { 1 }, 1, count)
+    };
+    let end = rust_xlsxwriter::row_col_to_cell((top + depth + n - 1) as u32, last as u16);
     let mut xml = format!(
         r#"{XML}<pivotTableDefinition xmlns="{SS}" name="PivotTable{id}" cacheId="{id}" dataCaption="Values" updatedVersion="3" minRefreshableVersion="3" createdVersion="3" compact="0" compactData="0" useAutoFormatting="1">"#
     );
-    write!(xml, r#"<location ref="A{top}:{end}" firstHeaderRow="1" firstDataRow="{depth}" firstDataCol="1""#).unwrap();
+    write!(xml, r#"<location ref="A{top}:{end}" firstHeaderRow="1" firstDataRow="{depth}" firstDataCol="{leading}""#).unwrap();
     if p.filter.is_some() {
         xml.push_str(r#" rowPageCount="1" colPageCount="1""#);
     }
     write!(xml, r#"/><pivotFields count="{}">"#, p.labels.len()).unwrap();
     let mut rows = 0;
     for (i, name) in p.labels.iter().enumerate() {
-        if name == &p.rows {
+        if let Some(m) = &p.matrix
+            && m.row_fields.contains(&i)
+        {
+            axis_field(&mut xml, "axisRow", m.counts[i], false);
+        } else if let Some(m) = &p.matrix
+            && m.col_fields.contains(&i)
+        {
+            axis_field(&mut xml, "axisCol", m.counts[i], false);
+        } else if p.matrix.is_none() && name == &p.rows {
             rows = i;
-            axis_field(&mut xml, "axisRow", n);
+            axis_field(&mut xml, "axisRow", n, true);
         } else if p.filter == Some(i) {
-            axis_field(&mut xml, "axisPage", p.filter_count);
+            axis_field(&mut xml, "axisPage", p.filter_count, true);
         } else if p.measures.iter().any(|measure| measure.index == i) {
             xml.push_str(
                 r#"<pivotField dataField="1" compact="0" outline="0" showAll="0"/>"#,
@@ -219,20 +266,26 @@ fn table_xml(p: &Pivot, id: usize) -> String {
             xml.push_str(r#"<pivotField compact="0" outline="0" showAll="0"/>"#);
         }
     }
-    write!(xml,r#"</pivotFields><rowFields count="1"><field x="{rows}"/></rowFields><rowItems count="{}">"#,n+1).unwrap();
-    for i in 0..n {
-        write!(xml, r#"<i><x v="{i}"/></i>"#).unwrap();
-    }
-    xml.push_str(r#"<i t="grand"><x/></i></rowItems>"#);
-    if count > 1 {
-        // -2 is the reserved field index for Excel's Values axis.
-        write!(xml, r#"<colFields count="1"><field x="-2"/></colFields><colItems count="{count}">"#).unwrap();
-        for i in 0..count {
-            write!(xml, r#"<i i="{i}"><x v="{i}"/></i>"#).unwrap();
-        }
-        xml.push_str("</colItems>");
+    xml.push_str("</pivotFields>");
+    if let Some(m) = &p.matrix {
+        matrix_axis(&mut xml, "row", &m.row_fields, &m.row_keys);
+        matrix_axis(&mut xml, "col", &m.col_fields, &m.col_keys);
     } else {
-        xml.push_str(r#"<colItems count="1"><i/></colItems>"#);
+        write!(xml,r#"<rowFields count="1"><field x="{rows}"/></rowFields><rowItems count="{}">"#,n+1).unwrap();
+        for i in 0..n {
+            write!(xml, r#"<i><x v="{i}"/></i>"#).unwrap();
+        }
+        xml.push_str(r#"<i t="grand"><x/></i></rowItems>"#);
+        if count > 1 {
+            // -2 is the reserved field index for Excel's Values axis.
+            write!(xml, r#"<colFields count="1"><field x="-2"/></colFields><colItems count="{count}">"#).unwrap();
+            for i in 0..count {
+                write!(xml, r#"<i i="{i}"><x v="{i}"/></i>"#).unwrap();
+            }
+            xml.push_str("</colItems>");
+        } else {
+            xml.push_str(r#"<colItems count="1"><i/></colItems>"#);
+        }
     }
     if let Some(index) = p.filter {
         write!(

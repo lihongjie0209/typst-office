@@ -59,9 +59,15 @@ pub fn pivot(
     /// The source table name.
     #[named]
     source: Option<Str>,
-    /// The text column to group by.
+    /// One text field title or an array of up to four titles for nested
+    /// row groups. Multiple row fields require a single measure.
     #[named]
-    rows: Option<Str>,
+    rows: Option<Value>,
+    /// Optional text field title or array of up to four titles for column
+    /// groups. This layout requires a single measure. Missing combinations
+    /// are blank, and grand totals aggregate the underlying records.
+    #[named]
+    columns: Option<Value>,
     /// A numeric column title or a nonempty array of measures. Each measure
     /// is a column title or a dictionary with `field`, optional `aggregate`
     /// and optional `title`. For example, `("Amount", (field: "Amount",
@@ -84,6 +90,9 @@ pub fn pivot(
         "values" => values.ok_or("missing pivot values")?,
         "aggregate" => aggregate,
     };
+    if let Some(columns) = columns {
+        spec.insert("columns".into(), columns);
+    }
     if let Some(filter) = filter {
         spec.insert("filter".into(), Value::Str(filter));
     }
@@ -499,7 +508,7 @@ fn as_cell(value: Value) -> Value {
 // Share the style arguments and their reflection metadata across both
 // constructors, while keeping cached results exclusive to formulas.
 macro_rules! styled_cell {
-    ($name:ident, $doc:literal, $arg:ident: $ty:ty => $key:literal $(, $result:ident)?) => {
+    ($name:ident, $doc:literal, $arg:ident: $ty:ty => $key:literal $(, $result:ident)? $(; $link:ident)?) => {
         #[doc = $doc]
         #[func(since = "unreleased")]
         pub fn $name(
@@ -510,6 +519,15 @@ macro_rules! styled_cell {
                 #[named]
                 $result: Option<Value>,
             )?
+            $(
+                /// An explicit HTTP, HTTPS or mailto link. The cell must contain
+                /// nonempty text, which serves as the display label.
+                #[named]
+                $link: Option<Str>,
+            )?
+            /// A plain-text Excel note attached to this cell.
+            #[named]
+            note: Option<Str>,
             /// Use bold text.
             #[named]
             bold: Option<bool>,
@@ -567,6 +585,8 @@ macro_rules! styled_cell {
             let mut props = dict! { $key => $arg };
             for (name, value) in [
                 $(("result", $result),)?
+                $(("link", $link.map(IntoValue::into_value)),)?
+                ("note", note.map(IntoValue::into_value)),
                 ("bold", bold.map(IntoValue::into_value)),
                 ("italic", italic.map(IntoValue::into_value)),
                 ("underline", underline.map(IntoValue::into_value)),
@@ -594,5 +614,5 @@ macro_rules! styled_cell {
     };
 }
 
-styled_cell!(cell, "Creates a styled cell from a literal value.", value: Value => "value");
+styled_cell!(cell, "Creates a styled cell from a literal value.", value: Value => "value"; link);
 styled_cell!(formula, "Creates a cell with a live Excel formula.", expr: Str => "formula", result);

@@ -26,8 +26,8 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copytree("tests/openxml", package / "openxml",
                     ignore=shutil.ignore_patterns("bin", "obj", ".gitignore"))
     for ext, fixtures in (("docx", ("office", "study", "math", "math-extended",
-                                    "table-header", "graphics", "fields", "sections", "captions")),
-                          ("xlsx", ("sales", "types", "charts", "enterprise", "rules", "chart-gallery"))):
+                                    "table-header", "graphics", "fields", "sections", "captions", "columns")),
+                          ("xlsx", ("sales", "types", "charts", "enterprise", "rules", "chart-gallery", "matrix"))):
         for fixture in fixtures:
             source = Path("tests") / ext / (fixture + ".typ")
             shutil.copy2(source, package)
@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.unpack_archive(archive, extracted)
     root = extracted / name
     for example, ext in (("office", "docx"), ("branded", "docx"), ("enterprise", "xlsx"),
-                         *reports):
+                         ("columns", "docx"), ("matrix", "xlsx"), *reports):
         subprocess.run([root / binary.name, "compile", "--office-strict",
                         example + ".typ", "check." + ext], cwd=root, check=True)
         if (root / ("check." + ext)).read_bytes() != (root / (example + "." + ext)).read_bytes():

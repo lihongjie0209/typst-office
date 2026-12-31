@@ -60,6 +60,26 @@ MULTI_PIVOT = """#excel.workbook(
     ),
   ),
 )"""
+MATRIX_PIVOT = """#let record(region, product, quarter, channel, amount) = (
+  region: region, product: product, quarter: quarter, channel: channel, amount: amount, rep: "Li",
+)
+#excel.workbook(
+  excel.sheet("Sales", table: excel.table(name: "SalesData",
+    data: (
+      record("West", "A", "Q1", "Web", 10),
+      record("West", "A", "Q1", "Web", 20),
+      record("West", "A", "Q2", "Web", 30),
+      record("West", "B", "Q1", "Web", 40),
+      record("East", "B", "Q1", "Store", 50),
+    ),
+    columns: ((key: "region"), (key: "product"), (key: "quarter"),
+              (key: "channel"), (key: "amount"), (key: "rep")),
+  )),
+  excel.pivot("Summary", source: "SalesData", filter: "rep",
+    rows: ("region", "product"), columns: ("quarter", "channel"),
+    values: "amount", aggregate: "average",
+  ),
+)"""
 
 
 def cli(*args, source=None, error=None, cwd=None):
@@ -250,6 +270,50 @@ class XlsxTests(unittest.TestCase):
                           ("E4", "=SUM(B2:B3)"), ("F4", "00001111222233334444")]:
             self.assertEqual(self.types.string(cells[ref]), text)
             self.assertIsNone(cells[ref].find(X + "f"))
+
+    def test_explicit_cell_links_and_notes(self):
+        src = """#excel.workbook(excel.sheet("Contact", protect: true,
+  excel.row(excel.cell("Visit", link: "https://example.org/?x=1&y=2",
+                       note: "A & B", bold: true, locked: false),
+            excel.cell("Mail", link: "mailto:team@example.org"),
+            "https://example.org/"),
+  excel.row(3, excel.formula("A2+1", result: 4, note: "Computed")),
+))"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        sheet = book.sheets["Contact"]
+        cells = book.cells("Contact")
+        self.assertEqual(book.string(cells["A1"]), "Visit")
+        self.assertEqual(book.string(cells["C1"]), "https://example.org/")
+        self.assertEqual(cells["B2"].findtext(X + "f"), "A2+1")
+        xf = book.style(cells["A1"])
+        self.assertEqual(xf.find(X + "protection").get("locked"), "0")
+        self.assertIsNotNone(book.styles.find(X + "fonts")[int(xf.get("fontId"))].find(X + "b"))
+        rels = book.parts["xl/worksheets/_rels/sheet1.xml.rels"]
+        links = {}
+        for link in sheet.iter(X + "hyperlink"):
+            rel, = [r for r in rels if r.get("Id") == link.get(R + "id")]
+            self.assertTrue(rel.get("Type").endswith("/hyperlink"))
+            self.assertEqual(rel.get("TargetMode"), "External")
+            links[link.get("ref")] = rel.get("Target")
+        self.assertEqual(links, {"A1": "https://example.org/?x=1&y=2", "B1": "mailto:team@example.org"})
+        comments, = [r for r in rels if r.get("Type").endswith("/comments")]
+        path = posixpath.normpath(posixpath.join("xl/worksheets", comments.get("Target")))
+        notes = {n.get("ref"): "".join(t.text or "" for t in n.iter(X + "t"))
+                 for n in book.parts[path.lstrip("/")].iter(X + "comment")}
+        self.assertEqual(notes, {"A1": "A & B", "B2": "Computed"})
+        vml = book.related("xl/worksheets/sheet1.xml", sheet.find(X + "legacyDrawing"), "vmlDrawing")
+        self.assertIn(vml, book.names)
+
+    def test_invalid_cell_links_and_notes(self):
+        for args in ['"X", link: "file:///tmp/test"', '"X", link: "javascript:void(0)"',
+                     '"X", link: "https://a:b@example.org"', '"X", link: "https://"', '"X", link: "https://a b"',
+                     '1, link: "https://example.org/"', '"", link: "https://example.org/"',
+                     '"X", note: ""', '"X", note: "A" * 32714']:
+            with self.subTest(args=args):
+                self.reject(f'#excel.workbook(excel.sheet("T", excel.row(excel.cell({args}))))')
+        for prop in ['note: "Text"', 'link: "https://example.org/"']:
+            with self.subTest(prop=prop):
+                self.reject(f'#excel.workbook(excel.sheet("T", styles: (excel.style("A1", ({prop},)),)))')
 
     def test_native_chart_types_anchors_and_series(self):
         book = Package(cli("compile", "-f", "xlsx", HERE / "charts.typ", "-"))
@@ -459,6 +523,78 @@ class XlsxTests(unittest.TestCase):
                     self.assertEqual(table.find(X + "pivotFields")[3].get("axis"), "axisPage")
                 else:
                     self.assertIsNone(table.find(X + "pageFields"))
+
+    def test_pivot_multiple_row_and_column_fields(self):
+        for filtered in [True, False]:
+            with self.subTest(filtered=filtered):
+                src = MATRIX_PIVOT if filtered else MATRIX_PIVOT.replace('filter: "rep",', "")
+                book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+                cells = book.cells("Summary")
+                top = 3 if filtered else 1
+                first = top + 3
+                self.assertEqual([book.string(cells[f"{c}{top}"]) for c in "CD"],
+                                 ["quarter", "channel"])
+                self.assertEqual([book.string(cells[f"{c}{top+1}"]) for c in "CEF"],
+                                 ["Q1", "Q2", "Grand Total"])
+                self.assertEqual([book.string(cells[f"{c}{top+2}"]) for c in "ABCDE"],
+                                 ["region", "product", "Web", "Store", "Web"])
+                self.assertEqual(book.string(cells[f"A{first}"]), "West")
+                self.assertEqual(book.string(cells[f"A{first+2}"]), "East")
+                self.assertEqual([book.string(cells[f"B{first+i}"]) for i in range(3)], ["A", "B", "B"])
+                self.assertEqual(book.string(cells[f"A{first+3}"]), "Grand Total")
+                # Row and column averages must use source records, ignoring missing intersections.
+                expected = [[15, None, 30, 20], [40, None, None, 40], [None, 50, None, 50],
+                            [70 / 3, 50, 30, 30]]
+                for row, values in enumerate(expected, first):
+                    for col, value in zip("CDEF", values):
+                        ref = f"{col}{row}"
+                        if value is None:
+                            self.assertTrue(ref not in cells or cells[ref].find(X + "v") is None, ref)
+                        else:
+                            self.assertAlmostEqual(float(cells[ref].findtext(X + "v")), value, msg=ref)
+                table = book.parts["xl/pivotTables/pivotTable1.xml"]
+                location = table.find(X + "location")
+                self.assertEqual(location.get("ref"), f"A{top}:F{first+3}")
+                self.assertEqual(location.get("firstDataRow"), "3")
+                self.assertEqual(location.get("firstDataCol"), "2")
+                for name, indices in [("rowFields", ["0", "1"]), ("colFields", ["2", "3"])]:
+                    self.assertEqual([f.get("x") for f in table.find(X + name)], indices)
+                field, = table.iter(X + "dataField")
+                self.assertEqual(field.get("fld"), "4")
+                self.assertEqual(field.get("subtotal"), "average")
+                if filtered:
+                    self.assertEqual(book.string(cells["A1"]), "rep")
+                    self.assertEqual(book.string(cells["B1"]), "(All)")
+                    self.assertEqual(table.find(f"{X}pageFields/{X}pageField").get("fld"), "5")
+                else:
+                    self.assertIsNone(table.find(X + "pageFields"))
+
+    def test_nested_row_pivot_without_column_axis(self):
+        src = MATRIX_PIVOT.replace('columns: ("quarter", "channel"),', "")
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        table = book.parts["xl/pivotTables/pivotTable1.xml"]
+        self.assertEqual(table.find(X + "location").get("ref"), "A3:C7")
+        self.assertIsNone(table.find(X + "colFields"))
+        self.assertEqual(table.find(X + "colItems").get("count"), "1")
+        cells = book.cells("Summary")
+        self.assertEqual([float(cells[f"C{i}"].findtext(X + "v")) for i in range(4, 8)],
+                         [20, 40, 50, 30])
+
+    def test_invalid_pivot_axes(self):
+        for key, invalid in [
+            ('rows: ("region", "product")', 'rows: ()'),
+            ('rows: ("region", "product")', 'rows: ("region", "region")'),
+            ('columns: ("quarter", "channel")', 'columns: "product"'),
+            ('columns: ("quarter", "channel")', 'columns: "rep"'),
+            ('columns: ("quarter", "channel")', 'columns: "missing"'),
+            ('columns: ("quarter", "channel")', 'columns: "amount"'),
+            ('columns: ("quarter", "channel")', 'columns: ("quarter", "quarter")'),
+            ('values: "amount"', 'values: ("amount", (field: "amount", aggregate: "sum"))'),
+            ('channel: channel', 'channel: 1'),
+        ]:
+            with self.subTest(invalid=invalid):
+                self.assertIn(key, MATRIX_PIVOT)
+                self.reject(MATRIX_PIVOT.replace(key, invalid))
 
     def test_invalid_pivot_measures_and_filters(self):
         for key, invalid in [

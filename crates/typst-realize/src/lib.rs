@@ -1123,6 +1123,7 @@ fn docx_needs_paragraph(styles: StyleChain) -> bool {
 /// Keep them in their surrounding paragraph, including adjacent spaces.
 fn docx_inline(content: &Content, styles: StyleChain) -> bool {
     content.is::<LinkElem>()
+        || content.is::<typst_library::docx::DocxTextboxElem>()
         || content.is::<typst_library::docx::DocxFloatElem>()
         || content.is::<typst_library::visualize::ImageElem>()
         || content.is::<DirectLinkElem>()

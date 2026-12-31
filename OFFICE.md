@@ -53,11 +53,18 @@ accidental edits only. Anyone with the file can read the stored formulas.
 Open `captions.docx` in Word and update fields after changing the figures.
 The figure and table sequences are independent.
 
-## Reuse the components
+## Demo layouts
 
-The `components.typ` module defines a memo layout, a signature block, a print
-setup and a regional pivot report. Import only the functions you need. The
-memo uses a floating PNG in Word and Typst placement in PDF. Recompile
+The examples under `tests/office-code` double as regression fixtures.
+Each application defines and maintains its own styles, signature placement,
+print settings and report logic in Typst. The example helpers in
+`components.typ` have no public API or compatibility guarantee.
+
+For a minimal example of native Word columns and an editable text box,
+compile `columns.typ`. In Excel, `matrix.typ` groups orders by two row
+fields and two column fields. The About sheet shows a link and a cell note.
+
+The memo uses a floating PNG in Word and Typst placement in PDF. Recompile
 `mark.typ` after changing the theme to regenerate the graphic.
 
 In `metrics.xlsx`, the first sheet has a page break after the third row.

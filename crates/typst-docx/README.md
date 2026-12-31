@@ -158,3 +158,15 @@ are allowed. Wrap modes are `square` (default), `top-bottom`, `none` (in front
 of text) and `behind`. Other targets keep the body in normal flow. For a
 separate PDF layout, see `tests/office-code/memo.typ` and `components.typ`.
 Compile `mark.typ` to `mark.png` in that directory first.
+
+## Columns and editable text boxes
+
+Use `#set page(columns: 2)`, `#set columns(gutter: 20pt)` and
+`#colbreak()` for equal-width Word columns. Word renders a requested
+separator as a plain line. See `tests/docx/columns.typ`.
+
+`#docx.textbox(width: 160pt, height: 45pt, x: 0pt, y: 120pt)[*Callout*]`
+creates an editable floating shape. It accepts inline text formatting and
+explicit line breaks. Keep the content short enough to fit the fixed height.
+Links, images, tables and nested text boxes are unsupported inside the box.
+Other output formats render its body in the normal text flow.

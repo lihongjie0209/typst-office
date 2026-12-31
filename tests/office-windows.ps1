@@ -7,7 +7,7 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections','captions','memo') {
+    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections','captions','memo','columns') {
         $path = Join-Path $Directory "$name.docx"
         $doc = $word.Documents.Open($path, $false, $true, $false)
         try {
@@ -29,6 +29,16 @@ try {
                 if ($doc.TablesOfContents.Item(1).Range.Paragraphs.Count -lt 2) {
                     throw 'Table of contents update failed'
                 }
+            }
+            if ($name -eq 'columns') {
+                $box = $doc.Shapes.Item(1).TextFrame
+                if ($doc.Sections.Item(1).PageSetup.TextColumns.Count -ne 2 -or
+                    $box.TextRange.Text -notlike '*Editable callout*') {
+                    throw 'Missing columns or text box'
+                }
+                $box.TextRange.Text = 'Updated'
+                if ($box.TextRange.Text.Trim() -ne 'Updated') { throw 'Text box edit failed' }
+                [ordered]@{file='columns';columns=2;edited=$true} | ConvertTo-Json -Compress
             }
             if ($name -eq 'memo') {
                 $picture = $doc.Shapes.Item(1)
@@ -300,5 +310,20 @@ try {
         if (!$pivot.RefreshTable() -or $summary.Range('B7').Value2 -ne 270 -or
             $summary.Range('C7').Value2 -ne 135) { throw 'Filtered pivot refresh failed' }
         [ordered]@{file='metrics';measures=4;total=420;filtered=210;refreshed=270} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'matrix.xlsx'),0,$true)
+    try {
+        $summary = $book.Worksheets.Item(2)
+        $pivot = $summary.PivotTables().Item(1)
+        $cell = $book.Worksheets.Item(3).Range('A1')
+        if ($cell.Hyperlinks.Item(1).Address -ne 'https://typst.app/' -or
+            $cell.Comment.Text() -notlike '*Refresh the pivot*') { throw 'Missing link or note' }
+        if ($pivot.RowFields().Count -ne 2 -or $pivot.ColumnFields().Count -ne 2 -or
+            $summary.Range('G8').Value2 -ne 75) { throw 'Incorrect matrix axes or total' }
+        $book.Worksheets.Item(1).Range('E2').Value2 = 14.0
+        if (!$pivot.RefreshTable() -or $summary.Range('G8').Value2 -ne 85) {
+            throw 'Matrix refresh failed'
+        }
+        [ordered]@{file='matrix';rows=2;columns=2;total=75;refreshed=85;note=$true;link=$true} | ConvertTo-Json -Compress
     } finally { $book.Close($false) }
 } finally { $excel.Quit() }

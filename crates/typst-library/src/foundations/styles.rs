@@ -1058,6 +1058,9 @@ impl NativeRuleMap {
             if target != Target::Docx {
                 rules.register(target, empty::<crate::docx::TemplateElem>());
                 rules.register(target, empty::<crate::docx::SectionElem>());
+                rules.register::<crate::docx::DocxTextboxElem>(target, |elem, _, _| {
+                    Ok(elem.body.clone())
+                });
                 rules.register::<crate::docx::DocxFloatElem>(target, |elem, _, _| {
                     Ok(elem.body.clone())
                 });

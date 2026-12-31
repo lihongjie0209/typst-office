@@ -39,6 +39,7 @@ impl DocxIntrospector {
                     }
                     Node::Page(_)
                     | Node::Outline { .. }
+                    | Node::Textbox(_)
                     | Node::Image(_)
                     | Node::Equation(_)
                     | Node::Text(..)
@@ -47,6 +48,7 @@ impl DocxIntrospector {
                     | Node::Reference { .. }
                     | Node::NoteRef { .. }
                     | Node::Linebreak
+                    | Node::Colbreak
                     | Node::Pagebreak => {}
                 }
             }

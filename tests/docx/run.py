@@ -419,6 +419,70 @@ Body #text(tracking: -0.25pt)[Tight]""")["word/document.xml"]
                 self.assertEqual(run.find(W + "spacing").get(W + "val"), tracking)
                 self.assertEqual(run.find(W + "sz").get(W + "val"), size)
 
+    def test_page_columns_and_column_breaks(self):
+        src = """#set page(columns: 2, width: 500pt, margin: 50pt)
+#set columns(gutter: 20pt)
+Left
+#colbreak()
+Right
+#table(columns: (100%,), [Full column])
+#set page(columns: 1)
+One
+#colbreak()
+Two"""
+        doc = self.export(src)["word/document.xml"]
+        first, second = doc.iter(W + "sectPr")
+        cols = first.find(W + "cols")
+        self.assertEqual(cols.get(W + "num"), "2")
+        self.assertEqual(cols.get(W + "space"), "400")
+        self.assertEqual(cols.get(W + "equalWidth"), "1")
+        self.assertIsNone(second.find(W + "cols"))
+        self.assertEqual([b.get(W + "type") for b in doc.iter(W + "br")], ["column", "page"])
+        width, = doc.iter(W + "gridCol")
+        self.assertEqual(width.get(W + "w"), "3800")
+
+    def test_invalid_column_geometry(self):
+        for count, gap, error in [(46, 0, "columns"), (2, -1, "gutter"), (3, 220, "gutter")]:
+            src = (f"#set page(columns: {count}, width: 500pt, margin: 50pt)\n"
+                   f"#set columns(gutter: {gap}pt)\nBody")
+            with self.subTest(count=count, gap=gap):
+                self.assertEqual(self.cli("compile", "-f", "docx", "-", "-",
+                                          source=src, error=error), b"")
+
+    def test_editable_anchored_textbox(self):
+        wp = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+        wps = "{http://schemas.microsoft.com/office/word/2010/wordprocessingShape}"
+        src = f"""#image(bytes({tuple(PNG)}), width: 12pt)
+#docx.textbox(width: 160pt, height: 45pt, x: 10pt, y: 5pt, wrap: "square")[
+  Hello *bold* _italic_ #linebreak() #underline[under]
+]"""
+        doc = self.export(src)["word/document.xml"]
+        anchor, = doc.iter(wp + "anchor")
+        ids = [node.get("id") for node in doc.iter(wp + "docPr")]
+        self.assertEqual(len(set(ids)), 2)
+        self.assertEqual(anchor.findtext(f"{wp}positionH/{wp}posOffset"), "127000")
+        self.assertEqual(anchor.findtext(f"{wp}positionV/{wp}posOffset"), "63500")
+        self.assertIsNotNone(anchor.find(wp + "wrapSquare"))
+        extent = anchor.find(wp + "extent")
+        self.assertEqual((extent.get("cx"), extent.get("cy")), ("2032000", "571500"))
+        shape, = anchor.iter(wps + "wsp")
+        self.assertEqual(shape.find(wps + "cNvSpPr").get("txBox"), "1")
+        box = shape.find(f"{wps}txbx/{W}txbxContent")
+        self.assertIn("Hello", text(box))
+        self.assertIsNotNone(box.find(f".//{W}br"))
+        for key, style in [("bold", "b"), ("italic", "i"), ("under", "u")]:
+            run, = [r for r in box.iter(W + "r") if text(r).strip() == key]
+            self.assertIsNotNone(run.find(f"{W}rPr/{W}{style}"))
+        self.assertTrue(self.cli("compile", "-f", "pdf", "-", "-", source=src).startswith(b"%PDF-"))
+
+    def test_invalid_textbox_dimensions_and_content(self):
+        for src in ['#docx.textbox(width: 0pt)[Empty]', '#docx.textbox(height: -1pt)[Negative]',
+                    '#docx.textbox[#table([A])]', '#docx.textbox[#docx.textbox[Nested]]',
+                    '#docx.textbox[#link("https://example.org")[Web]]']:
+            with self.subTest(src=src):
+                self.assertEqual(self.cli("compile", "-f", "docx", "-", "-",
+                                          source=src, error="docx.textbox"), b"")
+
     def test_page_selection(self):
         self.cli(
             "compile", "--format", "docx",

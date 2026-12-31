@@ -10,8 +10,8 @@ use std::ops::Range;
 
 use rust_xlsxwriter::{
     Chart, ChartType, Color, DocProperties, ExcelDateTime, Format, FormatAlign,
-    FormatBorder, FormatUnderline, Formula, ProtectionOptions, Workbook, Worksheet,
-    XlsxError, row_col_to_cell,
+    FormatBorder, FormatUnderline, Formula, Note, ProtectionOptions, Url, Workbook,
+    Worksheet, XlsxError, row_col_to_cell,
 };
 use typst_library::foundations::{Array, Datetime, Dict, Value};
 
@@ -98,6 +98,7 @@ struct Budget {
     rules: usize,
     cells: usize,
     formats: HashSet<Format>,
+    hyperlinks: usize,
     // Only the current sheet's defaults. Blank cells also consume the cell budget.
     defaults: HashMap<(usize, usize), Dict>,
     dimensions: usize,
@@ -118,6 +119,7 @@ fn reserve_dimensions(budget: &mut Budget, count: usize) -> Result<()> {
 
 fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<()> {
     budget.defaults.clear();
+    budget.hyperlinks = 0;
     let mut freeze_rows = 0;
     let mut freeze_cols = 0;
     let mut filter = false;
@@ -727,6 +729,9 @@ fn cell_format(props: &Dict) -> Result<(Format, usize, usize)> {
     for (key, value) in props {
         match (key.as_str(), value) {
             ("value" | "formula" | "result", _) => {}
+            // Range styles have neither a value nor a formula.
+            ("link" | "note", Value::Str(_))
+                if props.contains("value") || props.contains("formula") => {}
             ("colspan", Value::Int(n)) if (1..=COLS as i64).contains(n) => {
                 colspan = *n as usize;
             }
@@ -867,12 +872,43 @@ fn write_cell(
         ws.merge_range(r, c, (bottom - 1) as u32, (right - 1) as u16, "", &format)
             .map_err(error)?;
     }
+    if let Ok(Value::Str(note)) = props.get("note") {
+        let note = note.as_str();
+        // The writer reserves 54 characters for the author prefix.
+        if note.trim().is_empty()
+            || note.encode_utf16().count() > 32713
+            || note
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        {
+            return Err("invalid note: expected nonempty text of at most 32713 UTF-16 code units without invalid control characters".into());
+        }
+        check_text(note)?;
+        ws.insert_note(r, c, &Note::new(note).add_author_prefix(false))
+            .map_err(error)?;
+    }
+    let link = props.get("link").ok();
+    if link.is_some()
+        && !matches!(value, Some(Value::Str(s)) if !s.as_str().trim().is_empty())
+    {
+        return Err("link requires a nonempty text cell".into());
+    }
     // Use type-specific writer calls. In particular, text from imported data
     // must remain text even when it starts with '=' or looks like a URL.
     match (value, formula, result) {
         (Some(Value::Str(s)), None, None) => {
             check_text(s.as_str())?;
-            ws.write_string_with_format(r, c, s.as_str(), &format)
+            if let Some(Value::Str(target)) = link {
+                budget.hyperlinks += 1;
+                const MAX_HYPERLINKS: usize = 0xFFFA;
+                if budget.hyperlinks > MAX_HYPERLINKS {
+                    return Err("worksheet exceeds 65530 hyperlinks".into());
+                }
+                let url = hyperlink(target.as_str())?.set_text(s.as_str());
+                ws.write_url_with_format(r, c, url, &format)
+            } else {
+                ws.write_string_with_format(r, c, s.as_str(), &format)
+            }
         }
         (Some(Value::Bool(b)), None, None) => {
             ws.write_boolean_with_format(r, c, *b, &format)
@@ -907,6 +943,71 @@ fn write_cell(
     }
     .map_err(error)?;
     Ok(colspan)
+}
+
+/// Restrict the writer's broader URL support to web pages and email.
+/// In particular, never turn local files or UNC paths into relationships.
+fn hyperlink(target: &str) -> Result<Url> {
+    if target.encode_utf16().count() > 2079 {
+        return Err("link exceeds 2079 UTF-16 code units".into());
+    }
+    check_text(target)?;
+    if target.chars().any(|c| c.is_control() || c.is_whitespace())
+        || target.contains(['\\', '<', '>', '"'])
+    {
+        return Err("invalid character in link".into());
+    }
+    for suffix in target.split('%').skip(1) {
+        if !suffix.get(..2).is_some_and(|hex| {
+            hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && u8::from_str_radix(hex, 16).is_ok_and(|byte| !byte.is_ascii_control())
+        }) {
+            return Err("invalid escape in link".into());
+        }
+    }
+    if let Some(web) = target
+        .strip_prefix("https://")
+        .or_else(|| target.strip_prefix("http://"))
+    {
+        let authority = web.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = match authority.rsplit_once(':') {
+            Some((host, port)) if !authority.ends_with(']') => {
+                if port.is_empty()
+                    || !port.bytes().all(|b| b.is_ascii_digit())
+                    || port.parse::<u16>().is_err()
+                {
+                    return Err("invalid link port".into());
+                }
+                host
+            }
+            _ => authority,
+        };
+        let ipv6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        if !valid_host(host)
+            && ipv6.is_none_or(|h| h.parse::<std::net::Ipv6Addr>().is_err())
+        {
+            return Err("expected a valid link host without credentials".into());
+        }
+    } else if let Some(mail) = target.strip_prefix("mailto:") {
+        let address = mail.split('?').next().unwrap_or_default();
+        if !address.split_once('@').is_some_and(|(local, host)| {
+            !local.is_empty() && !local.contains(['/', ':', '#']) && valid_host(host)
+        }) {
+            return Err("expected an email address in mailto link".into());
+        }
+    } else {
+        return Err("expected an http://, https:// or mailto: link".into());
+    }
+    Ok(Url::new(target))
+}
+
+fn valid_host(host: &str) -> bool {
+    host.strip_suffix('.').unwrap_or(host).split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c == '-' || c.is_alphanumeric())
+    })
 }
 
 fn check_text(text: &str) -> Result<()> {

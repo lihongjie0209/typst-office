@@ -11,8 +11,9 @@ use xmlwriter::XmlWriter;
 
 use crate::encode::escape;
 
-const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
-const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub(crate) const WP: &str =
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+pub(crate) const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const PICTURE: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 
 #[derive(Debug, Clone)]
@@ -32,14 +33,32 @@ pub(crate) struct Image {
 /// Offsets in signed English Metric Units, relative to the text margin
 /// horizontally and the containing paragraph vertically.
 #[derive(Debug, Copy, Clone)]
-struct Anchor {
+pub(crate) struct Anchor {
     x: i32,
     y: i32,
     wrap: FloatWrap,
 }
 
 impl Anchor {
-    fn start(self, w: &mut XmlWriter, id: usize) {
+    pub(crate) fn new(
+        x: Length,
+        y: Length,
+        wrap: FloatWrap,
+        styles: StyleChain,
+        span: typst_syntax::Span,
+        element: &str,
+    ) -> SourceResult<Self> {
+        let offset = |length: Length| -> SourceResult<i32> {
+            let emu = (length.resolve(styles).to_pt() * 12_700.).round();
+            if !(i32::MIN as f64..=i32::MAX as f64).contains(&emu) {
+                bail!(span, "{element} offset is outside the Word coordinate range");
+            }
+            Ok(emu as i32)
+        };
+        Ok(Self { x: offset(x)?, y: offset(y)?, wrap })
+    }
+
+    pub(crate) fn start(self, w: &mut XmlWriter, id: usize) {
         w.start_element("wp:anchor");
         w.write_attribute("simplePos", "0");
         w.write_attribute("relativeHeight", &id);
@@ -66,7 +85,7 @@ impl Anchor {
         }
     }
 
-    fn wrapping(self, w: &mut XmlWriter) {
+    pub(crate) fn wrapping(self, w: &mut XmlWriter) {
         match self.wrap {
             FloatWrap::Square => {
                 w.start_element("wp:wrapSquare");
@@ -79,7 +98,11 @@ impl Anchor {
     }
 }
 
-pub(crate) fn image(elem: &Packed<ImageElem>, styles: StyleChain) -> Option<Image> {
+pub(crate) fn image(
+    elem: &Packed<ImageElem>,
+    styles: StyleChain,
+    area: Size,
+) -> Option<Image> {
     let data = elem.source.derived.data.clone();
     let format = match elem.format.get(styles) {
         Smart::Auto => ExchangeFormat::detect(&data)?,
@@ -94,9 +117,6 @@ pub(crate) fn image(elem: &Packed<ImageElem>, styles: StyleChain) -> Option<Imag
     let raster = RasterImage::plain(data.clone(), format).ok()?;
     let ratio = f64::from(raster.width()) / f64::from(raster.height());
 
-    // Word resolves nested layout when the file opens. Use the page text
-    // area as the reference for relative dimensions and intrinsic bounds.
-    let area = crate::page::Page::new(styles).area();
     let size = |sizing: Sizing, area| match sizing {
         Sizing::Rel(rel) => Some(rel.resolve(styles).relative_to(area).to_pt()),
         Sizing::Auto | Sizing::Fr(_) => None,
@@ -165,26 +185,19 @@ impl Image {
         elem: &Packed<DocxFloatElem>,
         styles: StyleChain,
     ) -> SourceResult<()> {
-        let offset = |length: Length| -> SourceResult<i32> {
-            let emu = (length.resolve(styles).to_pt() * 12_700.).round();
-            if !(i32::MIN as f64..=i32::MAX as f64).contains(&emu) {
-                bail!(
-                    elem.span(),
-                    "docx.float offset is outside the Word coordinate range"
-                );
-            }
-            Ok(emu as i32)
-        };
-        self.anchor = Some(Anchor {
-            x: offset(elem.x.get(styles))?,
-            y: offset(elem.y.get(styles))?,
-            wrap: elem.wrap.get(styles),
-        });
+        self.anchor = Some(Anchor::new(
+            elem.x.get(styles),
+            elem.y.get(styles),
+            elem.wrap.get(styles),
+            styles,
+            elem.span(),
+            "docx.float",
+        )?);
         Ok(())
     }
 
     /// Write a drawing inside the current run.
-    pub fn write(&self, w: &mut XmlWriter, id: usize) {
+    pub fn write(&self, w: &mut XmlWriter, id: usize, media: usize) {
         let extent = |w: &mut XmlWriter, name: &str| {
             w.start_element(name);
             w.write_attribute("cx", &self.width);
@@ -228,7 +241,7 @@ impl Image {
         w.start_element("pic:nvPicPr");
         w.start_element("pic:cNvPr");
         w.write_attribute("id", &id);
-        w.write_attribute_fmt("name", format_args!("image{id}.{}", self.extension));
+        w.write_attribute_fmt("name", format_args!("image{media}.{}", self.extension));
         w.end_element();
         w.start_element("pic:cNvPicPr");
         w.end_element();
@@ -236,7 +249,7 @@ impl Image {
 
         w.start_element("pic:blipFill");
         w.start_element("a:blip");
-        w.write_attribute_fmt("r:embed", format_args!("image{id}"));
+        w.write_attribute_fmt("r:embed", format_args!("image{media}"));
         w.end_element();
         if self.fit == ImageFit::Cover {
             rect(w, "a:srcRect");

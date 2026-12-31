@@ -7,6 +7,7 @@ pub(crate) enum Node {
     Tag(Tag),
     Page(Box<crate::encode::running::Section>),
     Image(crate::image::Image),
+    Textbox(crate::encode::textbox::Textbox),
     Equation(typst_library::foundations::Content),
     Table {
         headers: usize,
@@ -47,6 +48,7 @@ pub(crate) enum Node {
     },
     Linebreak,
     Pagebreak,
+    Colbreak,
     List {
         ordered: bool,
         items: Vec<Vec<Node>>,

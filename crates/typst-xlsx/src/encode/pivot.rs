@@ -21,7 +21,20 @@ pub(super) struct Measure {
     pub(super) caption: String,
 }
 
+pub(super) struct Matrix {
+    pub(super) row_fields: Vec<usize>,
+    pub(super) col_fields: Vec<usize>,
+    pub(super) row_keys: Vec<Vec<usize>>,
+    pub(super) col_keys: Vec<Vec<usize>>,
+    pub(super) counts: Vec<usize>,
+    // Each shared text item points to the first record containing it.
+    items: Vec<Vec<usize>>,
+    // Includes the grand total row and, if grouped by columns, a total column.
+    data: Vec<Vec<Option<f64>>>,
+}
+
 pub(super) struct Pivot {
+    pub(super) matrix: Option<Matrix>,
     pub(super) source: String,
     pub(super) rows: String,
     pub(super) measures: Vec<Measure>,
@@ -77,7 +90,7 @@ fn measure_list(
     spec: &Dict,
     labels: &[String],
     seen: &mut HashSet<String>,
-    rows: usize,
+    axes: &[usize],
     filter: Option<usize>,
 ) -> Result<Vec<Measure>> {
     let default = field(spec, "aggregate")?;
@@ -111,7 +124,7 @@ fn measure_list(
             _ => return Err("expected a pivot measure title or dictionary".into()),
         };
         let index = lookup(labels, name)?;
-        if index == rows || Some(index) == filter {
+        if axes.contains(&index) || Some(index) == filter {
             return Err("pivot rows, filter and values must be different columns".into());
         }
         let function = operation(aggregate)?;
@@ -129,6 +142,22 @@ fn measure_list(
         measures.push(Measure { index, aggregate: aggregate.into(), caption });
     }
     Ok(measures)
+}
+
+fn axis(spec: &Dict, key: &str, labels: &[String]) -> Result<Vec<usize>> {
+    let names = match spec.get(key) {
+        Ok(name @ Value::Str(_)) => std::slice::from_ref(name),
+        Ok(Value::Array(names)) if (1..=4).contains(&names.len()) => names.as_slice(),
+        Err(_) if key == "columns" => return Ok(vec![]),
+        _ => return Err(format!("expected one to four pivot fields for `{key}`")),
+    };
+    names
+        .iter()
+        .map(|name| match name {
+            Value::Str(s) => lookup(labels, s.as_str()),
+            _ => Err(format!("expected a text field title for pivot `{key}`")),
+        })
+        .collect()
 }
 
 fn lookup(labels: &[String], name: &str) -> Result<usize> {
@@ -187,10 +216,13 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
     let Ok(Value::Dict(spec)) = sheet.get("pivot") else {
         return Err("expected an excel.pivot specification".into());
     };
-    if sheet.len() != 2 || spec.len() != 4 + usize::from(spec.contains("filter")) {
+    if sheet.len() != 2
+        || spec.len()
+            != 4 + usize::from(spec.contains("filter"))
+                + usize::from(spec.contains("columns"))
+    {
         return Err("unexpected property on dedicated pivot sheet".into());
     }
-    let rows = field(spec, "rows")?;
     let table = find_table(sheets, field(spec, "source")?)?;
     let source = field(table, "name")?;
     let (Ok(Value::Array(columns)), Ok(Value::Array(data))) =
@@ -226,15 +258,25 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
         labels.push(title.to_owned());
         keys.push(key);
     }
-    let group_col = lookup(&labels, rows)?;
+    let row_fields = axis(spec, "rows", &labels)?;
+    let col_fields = axis(spec, "columns", &labels)?;
+    let axes = [row_fields.as_slice(), col_fields.as_slice()].concat();
+    let matrix_layout = axes.len() > 1;
+    let group_col = row_fields[0];
+    let rows = labels[group_col].clone();
     let filter = spec
         .contains("filter")
         .then(|| lookup(&labels, field(spec, "filter")?))
         .transpose()?;
-    if filter == Some(group_col) {
-        return Err("pivot filter and rows must be different columns".into());
+    for (i, &col) in axes.iter().enumerate() {
+        if axes[..i].contains(&col) || filter == Some(col) {
+            return Err("pivot rows, columns and filter must use distinct fields".into());
+        }
     }
-    let measures = measure_list(spec, &labels, &mut seen, group_col, filter)?;
+    let measures = measure_list(spec, &labels, &mut seen, &axes, filter)?;
+    if matrix_layout && measures.len() != 1 {
+        return Err("multiple pivot axes require a single measure".into());
+    }
     // Several measures can reuse a single source column. Bound the fanout
     // independently from both the cache size and the final worksheet size.
     if measures.len() > MAX_CELLS / data.len() {
@@ -308,6 +350,10 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
                 return Err(format!("pivot exceeds {MAX_GROUPS} filter items"));
             }
         }
+        if matrix_layout {
+            records.push(fields);
+            continue;
+        }
         let entry = index.entry(group.as_str().to_lowercase()).or_insert_with(|| {
             let next = summaries.len();
             summaries.push((group.to_string(), vec![Summary::default(); measures.len()]));
@@ -336,6 +382,9 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
         }
         records.push(fields);
     }
+    let matrix = matrix_layout
+        .then(|| Matrix::build(row_fields, col_fields, &labels, &records, &measures[0]))
+        .transpose()?;
     let finish = |entries: Vec<Summary>| {
         entries
             .into_iter()
@@ -347,10 +396,11 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
         .into_iter()
         .map(|(label, summary)| Ok((label, finish(summary)?)))
         .collect::<Result<_>>()?;
-    let totals = finish(grand)?;
+    let totals = if matrix_layout { vec![] } else { finish(grand)? };
     Ok(Pivot {
+        matrix,
         source: source.into(),
-        rows: rows.into(),
+        rows,
         measures,
         filter,
         filter_count: filter_items.len(),
@@ -364,9 +414,12 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
 impl Pivot {
     pub(super) fn write(&self, ws: &mut Worksheet, budget: &mut Budget) -> Result<()> {
         let multi = self.measures.len() > 1;
-        let cells = (self.measures.len() + 1) * (self.groups.len() + 2)
-            + usize::from(multi)
-            + 2 * usize::from(self.filter.is_some());
+        let cells = if let Some(matrix) = &self.matrix {
+            (matrix.row_fields.len() + matrix.col_keys.len() + 1)
+                * (matrix.row_keys.len() + matrix.col_fields.len() + 2)
+        } else {
+            (self.measures.len() + 1) * (self.groups.len() + 2) + usize::from(multi)
+        } + 2 * usize::from(self.filter.is_some());
         if cells > MAX_CELLS - budget.cells {
             return Err(format!("workbook exceeds {MAX_CELLS} expanded cells"));
         }
@@ -382,6 +435,9 @@ impl Pivot {
         } else {
             0
         };
+        if let Some(matrix) = &self.matrix {
+            return matrix.write(self, ws, header, &highlight);
+        }
         // Excel adds a separate column-axis caption for multiple measures.
         if multi {
             ws.write_string_with_format(header, 1, "Values", &highlight)
@@ -409,6 +465,217 @@ impl Pivot {
         for (i, value) in self.totals.iter().enumerate() {
             ws.write_number_with_format(last, (i + 1) as u16, *value, &highlight)
                 .map_err(error)?;
+        }
+        Ok(())
+    }
+}
+
+impl Matrix {
+    fn build(
+        row_fields: Vec<usize>,
+        col_fields: Vec<usize>,
+        labels: &[String],
+        records: &[Vec<Value>],
+        measure: &Measure,
+    ) -> Result<Self> {
+        // Match the cache writer's first-seen item IDs. Each field has a
+        // separate dictionary, independent of the other fields on its axis.
+        let mut items = vec![Vec::<usize>::new(); labels.len()];
+        let mut indices = vec![HashMap::<String, usize>::new(); labels.len()];
+        let mut keys = Vec::with_capacity(records.len());
+        let mut ids = vec![0; labels.len()];
+        for (i, fields) in records.iter().enumerate() {
+            for (col, value) in fields.iter().enumerate() {
+                let axis = row_fields.contains(&col) || col_fields.contains(&col);
+                let Value::Str(text) = value else {
+                    if axis {
+                        return Err(format!(
+                            "pivot axis `{}` must contain text",
+                            labels[col]
+                        ));
+                    }
+                    continue;
+                };
+                let name =
+                    if axis { text.as_str().to_lowercase() } else { text.to_string() };
+                let id = *indices[col].entry(name).or_insert_with(|| {
+                    items[col].push(i);
+                    items[col].len() - 1
+                });
+                if axis && records[items[col][id]][col] != *value {
+                    return Err(format!(
+                        "ambiguous pivot labels differing only by case: `{text}`"
+                    ));
+                }
+                ids[col] = id;
+            }
+            let key =
+                |axis: &[usize]| axis.iter().map(|&col| ids[col]).collect::<Vec<_>>();
+            keys.push((key(&row_fields), key(&col_fields)));
+        }
+        drop(indices);
+        let mut row_keys: Vec<_> = keys.iter().map(|(row, _)| row.clone()).collect();
+        row_keys.sort_unstable();
+        row_keys.dedup();
+        let mut col_keys = vec![];
+        if !col_fields.is_empty() {
+            col_keys.extend(keys.iter().map(|(_, col)| col.clone()));
+            col_keys.sort_unstable();
+            col_keys.dedup();
+        }
+        // Keep room for the row labels and grand totals, including empty
+        // intersections: a small sparse input can imply a very large grid.
+        let width = col_keys.len() + 1;
+        let height = row_keys.len() + 1;
+        if width < col_fields.len() {
+            return Err(
+                "pivot has too few data columns to display its field headers".into()
+            );
+        }
+        if row_keys.len() > MAX_GROUPS
+            || row_fields.len() + width > COLS
+            || row_fields.len() + width
+                > MAX_CACHE_CELLS / (height + col_fields.len() + 1)
+        {
+            return Err(
+                "expanded pivot matrix exceeds the worksheet or cell limit".into()
+            );
+        }
+
+        // Every observation contributes directly to each total. This keeps
+        // averages weighted and distinguishes a missing combination from zero.
+        let mut grid = vec![vec![Summary::default(); width]; height];
+        for ((row, col), fields) in keys.into_iter().zip(records) {
+            let Value::Float(value) = fields[measure.index] else {
+                return Err(format!(
+                    "pivot values column `{}` must be numeric",
+                    labels[measure.index]
+                ));
+            };
+            let r = row_keys.binary_search(&row).unwrap();
+            let bottom = height - 1;
+            let right = width - 1;
+            if !col_keys.is_empty() {
+                let c = col_keys.binary_search(&col).unwrap();
+                grid[r][c].add(value, &measure.aggregate);
+                grid[bottom][c].add(value, &measure.aggregate);
+            }
+            grid[r][right].add(value, &measure.aggregate);
+            grid[bottom][right].add(value, &measure.aggregate);
+        }
+        let data = grid
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|summary| {
+                        (summary.count != 0)
+                            .then(|| summary.finish(&measure.aggregate))
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            row_fields,
+            col_fields,
+            row_keys,
+            col_keys,
+            counts: items.iter().map(Vec::len).collect(),
+            items,
+            data,
+        })
+    }
+
+    fn write(
+        &self,
+        pivot: &Pivot,
+        ws: &mut Worksheet,
+        top: u32,
+        highlight: &Format,
+    ) -> Result<()> {
+        let header = top + self.col_fields.len() as u32;
+        let left = self.row_fields.len() as u16;
+        let right = left + self.col_keys.len() as u16;
+        let bottom = header + 1 + self.row_keys.len() as u32;
+        ws.set_column_range_width(0, left - 1, 26.).map_err(error)?;
+        ws.set_column_range_width(left, right, 24.).map_err(error)?;
+        let caption = &pivot.measures[0].caption;
+        if self.col_fields.is_empty() {
+            ws.write_string_with_format(top, left, caption, highlight)
+                .map_err(error)?;
+        } else {
+            ws.write_string_with_format(top, 0, caption, highlight)
+                .map_err(error)?;
+            for (i, &field) in self.col_fields.iter().enumerate() {
+                ws.write_string_with_format(
+                    top,
+                    left + i as u16,
+                    &pivot.labels[field],
+                    highlight,
+                )
+                .map_err(error)?;
+            }
+            ws.write_string_with_format(top + 1, right, "Grand Total", highlight)
+                .map_err(error)?;
+        }
+        for (i, &field) in self.row_fields.iter().enumerate() {
+            ws.write_string_with_format(
+                header,
+                i as u16,
+                &pivot.labels[field],
+                highlight,
+            )
+            .map_err(error)?;
+        }
+        ws.write_string_with_format(bottom, 0, "Grand Total", highlight)
+            .map_err(error)?;
+
+        // Excel's tabular layout leaves a parent label blank when the
+        // matching prefix has already been displayed in the preceding item.
+        for (fields, keys, vertical) in [
+            (&self.row_fields, &self.row_keys, true),
+            (&self.col_fields, &self.col_keys, false),
+        ] {
+            for (i, key) in keys.iter().enumerate() {
+                for (depth, &field) in fields.iter().enumerate() {
+                    if i > 0 && key[..=depth] == keys[i - 1][..=depth] {
+                        continue;
+                    }
+                    let record = self.items[field][key[depth]];
+                    let Value::Str(label) = &pivot.records[record][field] else {
+                        unreachable!("validated text pivot field")
+                    };
+                    if vertical {
+                        ws.write_string(
+                            header + 1 + i as u32,
+                            depth as u16,
+                            label.as_str(),
+                        )
+                        .map_err(error)?;
+                    } else {
+                        ws.write_string_with_format(
+                            top + 1 + depth as u32,
+                            left + i as u16,
+                            label.as_str(),
+                            highlight,
+                        )
+                        .map_err(error)?;
+                    }
+                }
+            }
+        }
+        for (i, entries) in self.data.iter().enumerate() {
+            let row = header + 1 + i as u32;
+            for (j, entry) in entries.iter().enumerate() {
+                let Some(value) = entry else { continue };
+                let col = left + j as u16;
+                if row == bottom || (col == right && !self.col_fields.is_empty()) {
+                    ws.write_number_with_format(row, col, *value, highlight)
+                        .map_err(error)?;
+                } else {
+                    ws.write_number(row, col, *value).map_err(error)?;
+                }
+            }
         }
         Ok(())
     }
