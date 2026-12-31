@@ -4,7 +4,7 @@
 
 This community fork adds editable Word documents and Excel workbooks to Typst.
 [Download a release](https://github.com/lihongjie0209/typst-office/releases) ·
-[Usage and limitations](OFFICE.md) · [Word](crates/typst-docx/README.md) ·
+[Rust SDK](sdk/README.md) · [crates.io](https://crates.io/crates/typst-office) · [Usage and limitations](OFFICE.md) · [Word](crates/typst-docx/README.md) ·
 [Excel](crates/typst-xlsx/README.md) · [SDK validation](tests/openxml/README.md)
 
 The following documentation describes upstream Typst.

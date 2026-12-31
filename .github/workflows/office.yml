@@ -60,3 +60,25 @@ jobs:
           name: typst-office-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+  sdk:
+    name: Compile and test the Rust SDK
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+      - run: rustup toolchain install 1.96.0 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: office-sdk
+          cache-directories: ${{ runner.temp }}/office-sdk/target
+      - name: Stage registry packages outside the CLI workspace
+        run: |
+          python3 -m pip install toml==0.10.2
+          python3 sdk/package.py "$RUNNER_TEMP/office-sdk"
+      - name: Test the public API, examples and package graph
+        run: |
+          cd "$RUNNER_TEMP/office-sdk"
+          cargo +1.96.0 test --locked --workspace
+          cargo +1.96.0 package --locked --workspace --no-verify

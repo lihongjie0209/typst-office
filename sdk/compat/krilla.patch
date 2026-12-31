@@ -1,0 +1,280 @@
+--- a/src/typst_pdf/convert.rs
++++ b/src/typst_pdf/convert.rs
+@@ -29,7 +29,6 @@
+ use typst_syntax::Span;
+
+ use crate::typst_pdf::attach::attach_files;
+-use crate::typst_pdf::form::{AcroForm, WidgetAnnotation, build_field_tree, handle_field_widget};
+ use crate::typst_pdf::image::handle_image;
+ use crate::typst_pdf::link::{LinkAnnotation, handle_link};
+ use crate::typst_pdf::metadata::build_metadata;
+@@ -76,7 +75,6 @@
+         anchors,
+         &page_index_converter,
+     );
+-    let acro_form = AcroForm::collect_from_document(typst_document)?;
+
+     let mut gc = GlobalContext::new(
+         typst_document,
+@@ -86,7 +84,6 @@
+         page_index_converter,
+         tags,
+         warnings,
+-        acro_form,
+     );
+
+     convert_pages(&mut gc, &mut document)?;
+@@ -97,10 +94,6 @@
+     document.set_metadata(build_metadata(&gc, doc_lang));
+     document.set_tag_tree(tree);
+
+-    if !gc.acro_form.is_empty() {
+-        document.set_field_tree(build_field_tree(&mut gc)?);
+-    }
+-
+     finish(document, gc)
+ }
+
+@@ -177,9 +170,6 @@
+
+         let link_annotations = fc.link_annotations.into_values().flatten();
+         tags::add_link_annotations(gc, &mut page, link_annotations);
+-
+-        let widget_annotations = fc.widget_annotations;
+-        tags::add_widget_annotations(gc, &mut page, widget_annotations.into_iter())?;
+     }
+
+     Ok(())
+@@ -245,8 +235,6 @@
+     states: Vec<State>,
+     /// The link annotations belonging to a Link tag.
+     link_annotations: IndexMap<GroupId, SmallVec<[LinkAnnotation; 1]>, FxBuildHasher>,
+-    /// The widget annotation belonging to each field, identified by its Location.
+-    widget_annotations: Vec<WidgetAnnotation>,
+ }
+
+ impl FrameContext {
+@@ -255,7 +243,6 @@
+             page_idx,
+             states: vec![State::new(size)],
+             link_annotations: IndexMap::default(),
+-            widget_annotations: vec![],
+         }
+     }
+
+@@ -296,10 +283,6 @@
+         let annotations = self.link_annotations.entry(id).or_default();
+         annotations.push(annotation);
+     }
+-
+-    pub(crate) fn push_widget_annotation(&mut self, annotation: WidgetAnnotation) {
+-        self.widget_annotations.push(annotation);
+-    }
+ }
+
+ /// Globally needed context for converting a Typst document.
+@@ -328,8 +311,6 @@
+     pub(crate) tags: Tags,
+     /// Warnings generated while producing the output.
+     pub(crate) warnings: &'a mut EcoVec<SourceDiagnostic>,
+-    /// Form fields.
+-    pub(crate) acro_form: AcroForm,
+ }
+
+ impl<'a> GlobalContext<'a> {
+@@ -342,7 +323,6 @@
+         page_index_converter: PageIndexConverter,
+         tags: Tags,
+         warnings: &'a mut EcoVec<SourceDiagnostic>,
+-        acro_form: AcroForm,
+     ) -> GlobalContext<'a> {
+         Self {
+             fonts_forward: FxHashMap::default(),
+@@ -356,7 +336,6 @@
+             page_index_converter,
+             tags,
+             warnings,
+-            acro_form,
+         }
+     }
+ }
+@@ -407,7 +386,7 @@
+             }
+             FrameItem::Link(link, size) => handle_link(gc, fc, link, *size)?,
+             FrameItem::FormField(widget) => {
+-                handle_field_widget(gc, fc, surface, widget)?;
++                bail!(widget.span, "interactive PDF forms are unavailable in typst-office");
+             }
+             FrameItem::Tag(Tag::Start(_, flags)) => {
+                 if flags.tagged {
+@@ -558,17 +537,6 @@
+                 "a PDF floating point number is larger than the allowed limit";
+                 hint: "set the PDF version to PDF 1.5 or later";
+             ),
+-            KrillaError::StandardFont(..) => bail!(
+-                Span::detached(),
+-                "a PDF standard font was used, but that is not allowed in PDF 2.0";
+-                hint: "these fonts are used by textboxes and choice fields";
+-                hint: "set the PDF version to PDF 1.7 or earlier, or remove form fields";
+-            ),
+-            KrillaError::Xmp(xmp_error) => bail!(
+-                Span::detached(),
+-                "invalid custom XMP metadata: {xmp_error}";
+-                hint: "please report this as a bug";
+-            ),
+         },
+     }
+ }
+@@ -772,14 +740,6 @@
+                 hint: "make sure your images and equations have alt text";
+             )
+         }
+-        ValidationError::MissingFieldAltName(loc) => {
+-            let span = to_span(*loc);
+-            error!(
+-                span, "{prefix} missing alt name";
+-                hint: "add a `#form.label` that points to this field";
+-                hint: "for `#form.radio-group`, you must set the `title` property instead";
+-            )
+-        }
+         ValidationError::NoDocumentLanguage => error!(
+             Span::detached(),
+             "{prefix} missing document language";
+@@ -811,29 +771,6 @@
+             "{prefix} missing document date";
+             hint: "set the date of the document";
+         ),
+-        ValidationError::AnnotationHasConditionalAppearance(loc) => {
+-            let span = to_span(*loc);
+-            error!(
+-                span, "{prefix} annotation has hover or down styles";
+-                hint: "hover and down styles are not supported in this PDF standard";
+-                hint: "remove `form.widget` show rules that vary on the widget's `state`";
+-            )
+-        }
+-        ValidationError::ContainsMutatingAction(loc) => {
+-            let span = to_span(*loc);
+-            error!(
+-                span, "{prefix} document contains an action that may change its visual appearance";
+-                hint: "remove the action from the element";
+-            )
+-        }
+-        ValidationError::ContainsAdditionalActions(loc) => {
+-            let span = to_span(*loc);
+-            error!(
+-                span, "{prefix} annotation performs an action when clicked";
+-                hint: "actions are not supported in this PDF standard";
+-                hint: "remove the action from the element";
+-            )
+-        }
+         ValidationError::EmbeddedPDF(loc) => {
+             error!(
+                 to_span(*loc),
+@@ -903,21 +840,6 @@
+                     ))
+             }
+         }
+-        ValidationError::MissingXmpPropertyDescription {
+-            namespace_uri,
+-            property_name,
+-        } => {
+-            error!(
+-                Span::detached(), "{prefix} missing xmp property description for `{property_name}` in `{namespace_uri}`";
+-                hint: "please report this as a bug";
+-            )
+-        }
+-        ValidationError::UnsupportedXmpValueType { namespace_uri, property_name } => {
+-            error!(
+-                Span::detached(), "{prefix} unsupported xmp value type for `{property_name}` in `{namespace_uri}`";
+-                hint: "please report this as a bug";
+-            )
+-        }
+     }
+ }
+
+--- a/src/typst_pdf/tags/mod.rs
++++ b/src/typst_pdf/tags/mod.rs
+@@ -14,7 +14,6 @@
+
+ use crate::typst_pdf::PdfOptions;
+ use crate::typst_pdf::convert::{FrameContext, GlobalContext};
+-use crate::typst_pdf::form::WidgetAnnotation;
+ use crate::typst_pdf::link::{LinkAnnotation, LinkAnnotationKind};
+ use crate::typst_pdf::tags::tree::Tree;
+
+@@ -174,30 +173,6 @@
+     }
+ }
+
+-/// Add all widget annotations that were found in the page frame.
+-pub fn add_widget_annotations(
+-    gc: &mut GlobalContext,
+-    page: &mut Page,
+-    annotations: impl Iterator<Item = WidgetAnnotation>,
+-) -> SourceResult<()> {
+-    annotations
+-        .map(|annot| {
+-            let annot_id = annot.annotation_id;
+-            let action = annot.get_krilla_action(gc)?;
+-            let identifier = gc
+-                .acro_form
+-                .get_field_mut(annot.field_location)
+-                .expect_internal("could not find field for location")
+-                .at(Span::detached())?
+-                .insert_annotation(page, annot, action)?;
+-            if let Some(annot_id) = annot_id {
+-                gc.tags.annotations.init(annot_id, identifier);
+-            }
+-            Ok(())
+-        })
+-        .collect_combined_result()
+-}
+-
+ /// Automatically calls [`Surface::end_tagged`] when dropped.
+ pub struct TagHandle<'a, 'b> {
+     surface: &'b mut Surface<'a>,
+--- a/src/typst_pdf/mod.rs
++++ b/src/typst_pdf/mod.rs
+@@ -2,7 +2,6 @@
+
+ mod attach;
+ mod convert;
+-mod form;
+ mod format;
+ mod image;
+ mod link;
+--- a/src/typst_pdf/metadata.rs
++++ b/src/typst_pdf/metadata.rs
+@@ -39,10 +39,6 @@
+         metadata = metadata.description(description.to_string());
+     }
+
+-    if let Some(version) = &gc.document.info().version {
+-        metadata = metadata.version_id(version.to_string());
+-    }
+-
+     if let Smart::Custom(ident) = gc.options.ident.clone() {
+         metadata = metadata.document_id(ident);
+     }
+--- a/src/typst_pdf/format.rs
++++ b/src/typst_pdf/format.rs
+@@ -550,10 +550,18 @@
+ }
+
+ /// Encapsulates a list of compatible PDF standards.
+-#[derive(Clone, Eq, PartialEq, Hash)]
++#[derive(Clone, Eq, PartialEq)]
+ pub struct PdfStandards {
+     pub(crate) config: krilla::configure::Configuration,
+ }
++impl std::hash::Hash for PdfStandards {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        for standard in self.standards() {
++            standard.hash(state);
++        }
++    }
++}
++
+
+ cast! {
+     PdfStandards,
