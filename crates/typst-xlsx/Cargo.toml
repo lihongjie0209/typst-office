@@ -16,6 +16,7 @@ readme = "README.md"
 typst-library = { workspace = true }
 typst-syntax = { workspace = true }
 rust_xlsxwriter = { workspace = true }
+zip = { workspace = true }
 
 [lints]
 workspace = true

@@ -119,3 +119,19 @@ spacing. Non-Word targets keep the body and ordinary Typst spacing.
 Common heading patterns include `第1章`, `第一章`, `（一）`, `(1)` and
 `一.1`. When Word cannot reliably strip punctuation from a reference,
 including ASCII parentheses, the reference remains clickable text.
+
+## Caption fields and table pagination
+
+Wrap an image or table in a numbered figure and reference its label.
+See `tests/docx/captions.typ`. Word uses separate SEQ fields for ordinary
+decimal figure and table numbers. REF fields point to the number in the
+caption, including forward references. Refresh fields after rearranging
+content. Custom numbering, other figure kinds and captions in footnotes
+retain static results.
+
+Fixed and page-relative row heights become exact Word heights and can
+clip tall content. Use auto tracks to allow growth. A cell with
+`breakable: false` prevents splitting its rows. Merged spans also request
+that consecutive rows stay together. Word makes the final pagination
+decision. Percentage insets use the spanned dimensions. Vertical insets
+on flexible tracks use a one-line estimate per row.

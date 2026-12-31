@@ -12,6 +12,7 @@ pub(super) fn module() -> Module {
     let mut scope = Scope::deduplicating();
     scope.define_elem::<WorkbookElem>();
     scope.define_func::<sheet>();
+    scope.define_func::<pivot>();
     scope.define_func::<print>();
     scope.define_func::<style>();
     scope.define_func::<chart>();
@@ -45,6 +46,38 @@ pub(crate) const WORKBOOK_UNSUPPORTED_RULE: ShowFn<WorkbookElem> = |elem, _, _| 
         hint: "choose a file name ending in `.xlsx` or pass `--format xlsx`";
     )
 };
+
+/// Creates a dedicated summary worksheet with a native Excel pivot table.
+///
+/// The source must be a named `excel.table` in this workbook. Select the
+/// group and measure by their column titles, even when the titles differ
+/// from the original record keys.
+#[func(since = "unreleased")]
+pub fn pivot(
+    /// The name of the new summary worksheet.
+    name: Str,
+    /// The source table name.
+    #[named]
+    source: Option<Str>,
+    /// The text column to group by.
+    #[named]
+    rows: Option<Str>,
+    /// The numeric column to summarize.
+    #[named]
+    values: Option<Str>,
+    /// The summary operation, one of `"sum"`, `"count"` or `"average"`.
+    #[named]
+    #[default("sum".into())]
+    aggregate: Str,
+) -> StrResult<Dict> {
+    let spec = dict! {
+        "source" => source.ok_or("missing pivot source")?,
+        "rows" => rows.ok_or("missing pivot rows")?,
+        "values" => values.ok_or("missing pivot values")?,
+        "aggregate" => aggregate,
+    };
+    Ok(dict! { "name" => name, "pivot" => spec })
+}
 
 /// Creates a named worksheet from rows.
 #[func(since = "unreleased")]
@@ -87,6 +120,19 @@ pub fn sheet(
     #[named]
     #[default(false)]
     auto_filter: bool,
+    /// Enable worksheet protection against accidental edits. Anyone can
+    /// turn off this protection without a password.
+    #[named]
+    #[default(false)]
+    protect: bool,
+    /// Allow sorting unlocked ranges on a protected worksheet.
+    #[named]
+    #[default(false)]
+    allow_sort: bool,
+    /// Allow using existing filters on a protected worksheet.
+    #[named]
+    #[default(false)]
+    allow_filter: bool,
     /// Page setup and print ranges created with `excel.print`.
     #[named]
     print: Option<Dict>,
@@ -131,6 +177,15 @@ pub fn sheet(
         "validations" => validations,
         "conditions" => conditions,
     };
+    if protect {
+        props.insert("protect".into(), Value::Bool(true));
+    }
+    if allow_sort {
+        props.insert("allow-sort".into(), Value::Bool(true));
+    }
+    if allow_filter {
+        props.insert("allow-filter".into(), Value::Bool(true));
+    }
     if !styles.is_empty() {
         props.insert("styles".into(), Value::Array(styles));
     }
@@ -336,9 +391,13 @@ pub fn series(
 /// length on the containing worksheet, for example `"A2:A4"` and `"B2:B4"`.
 #[func(since = "unreleased")]
 pub fn chart(
-    /// The chart type, one of `"column"`, `"bar"`, `"line"` or `"pie"`.
+    /// The chart type. Supported types are `"column"`, `"stacked-column"`,
+    /// `"bar"`, `"stacked-bar"`, `"line"`, `"area"`, `"pie"`, `"doughnut"`,
+    /// `"radar"` and `"scatter"`.
     kind: Str,
-    /// Cell range containing the category labels.
+    /// Cell range containing the category labels. Scatter charts use this
+    /// range for X coordinates and the series values for Y coordinates.
+    /// Each coordinate must be numeric. Formulas require a numeric cached result.
     categories: Str,
     /// A single range string or an array of 1 to 255 named series such as
     /// `(excel.series("Revenue", "B2:B4"), excel.series("Cost", "C2:C4"))`.
@@ -447,6 +506,14 @@ macro_rules! styled_cell {
             /// Wrap text within the cell.
             #[named]
             wrap: Option<bool>,
+            /// Whether a protected worksheet prevents edits to this cell.
+            /// Excel locks cells by default.
+            #[named]
+            locked: Option<bool>,
+            /// Hide the formula in the formula bar while the sheet is
+            /// protected. The file still contains the formula.
+            #[named]
+            hidden_formula: Option<bool>,
             /// Number of columns spanned by the cell.
             #[named]
             colspan: Option<usize>,
@@ -470,6 +537,8 @@ macro_rules! styled_cell {
                 ("align", align.map(IntoValue::into_value)),
                 ("valign", valign.map(IntoValue::into_value)),
                 ("wrap", wrap.map(IntoValue::into_value)),
+                ("locked", locked.map(Value::Bool)),
+                ("hidden-formula", hidden_formula.map(Value::Bool)),
                 ("colspan", colspan.map(IntoValue::into_value)),
                 ("rowspan", rowspan.map(IntoValue::into_value)),
             ] {

@@ -3780,6 +3780,7 @@ dependencies = [
  "rust_xlsxwriter",
  "typst-library",
  "typst-syntax",
+ "zip",
 ]
 
 [[package]]

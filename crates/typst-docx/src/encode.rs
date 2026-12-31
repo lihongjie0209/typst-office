@@ -1,5 +1,6 @@
 //! Serialize semantic document nodes into a `WordprocessingML` package.
 
+mod captions;
 pub(crate) mod headings;
 mod notes;
 pub(crate) mod running;
@@ -80,6 +81,7 @@ fn package(
         rels: xml("Relationships", PACKAGE),
         lists: vec![],
         style_ids,
+        captions: captions::Captions::collect(nodes),
         headings: headings::Headings::collect(nodes),
         bookmarks: HashMap::new(),
         links: 0,
@@ -89,6 +91,7 @@ fn package(
         needs_paragraph: true,
         notes,
         cell_alignment: None,
+        keep_row_with_next: false,
     };
     relationship(&mut body.rels, "settings", "settings", "settings.xml");
     relationship(&mut body.rels, "styles", "styles", "styles.xml");
@@ -227,6 +230,19 @@ fn styles() -> String {
     empty(&mut w, "w:qFormat");
     w.end_element();
 
+    w.start_element("w:style");
+    w.write_attribute("w:type", "paragraph");
+    w.write_attribute("w:styleId", "Caption");
+    val(&mut w, "w:name", "caption");
+    val(&mut w, "w:basedOn", "Normal");
+    val(&mut w, "w:next", "Normal");
+    empty(&mut w, "w:qFormat");
+    w.start_element("w:pPr");
+    empty(&mut w, "w:keepLines");
+    val(&mut w, "w:jc", "center");
+    w.end_element();
+    w.end_element();
+
     notes::styles(&mut w);
     for level in 1..=9 {
         w.start_element("w:style");
@@ -333,6 +349,7 @@ struct Body {
     rels: XmlWriter,
     lists: Vec<bool>,
     style_ids: Vec<String>,
+    captions: captions::Captions,
     headings: headings::Headings,
     bookmarks: HashMap<Location, usize>,
     links: usize,
@@ -342,6 +359,7 @@ struct Body {
     needs_paragraph: bool,
     notes: notes::Notes,
     cell_alignment: Option<&'static str>,
+    keep_row_with_next: bool,
 }
 
 impl Body {
@@ -376,6 +394,7 @@ impl Body {
                     if let Tag::Start(_, flags) = tag
                         && flags.introspectable
                         && !self.headings.contains(tag.location())
+                        && !self.captions.contains(tag.location())
                     {
                         // A point bookmark works for both inline and block
                         // targets and cannot cross paragraph or cell boundaries.
@@ -442,12 +461,12 @@ impl Body {
                     }
                     self.finish_paragraph();
                 }
-                Node::Table { columns, rows, headers } => {
+                Node::Table { layout, rows, headers } => {
                     if number.is_some() {
                         self.paragraph(None, depth, number);
                     }
                     self.finish_paragraph();
-                    self.table(columns, rows, *headers, link);
+                    self.table(layout, rows, *headers, link);
                 }
                 Node::List { ordered, items } => {
                     if number.is_some() {
@@ -475,12 +494,18 @@ impl Body {
                     let id = self.bookmark(*dest);
                     self.emit(body, depth, number, Some(Hyperlink::Internal(id)));
                 }
+                Node::CaptionNumber { dest, table, value, style } => {
+                    self.paragraph(None, depth, number);
+                    self.caption_number(*dest, *table, *value, style);
+                }
                 Node::HeadingNumber { text, .. } => {
                     self.paragraph(None, depth, number);
                     run(&mut self.doc, &format!("{text} "), &RunStyle::default(), false);
                 }
                 Node::Reference { dest, page, text, style }
-                    if *page || self.headings.can_reference(*dest, text) =>
+                    if *page
+                        || self.headings.can_reference(*dest, text)
+                        || self.captions.contains(*dest) =>
                 {
                     self.paragraph(None, depth, number);
                     self.reference(*dest, *page, text, style);
@@ -549,7 +574,7 @@ impl Body {
 
     fn table(
         &mut self,
-        columns: &crate::table::Columns,
+        layout: &crate::table::TableLayout,
         rows: &[Vec<Cell>],
         headers: usize,
         link: Option<Hyperlink<'_>>,
@@ -560,14 +585,12 @@ impl Body {
 
         let w = &mut self.doc;
         w.start_element("w:tbl");
-        columns.write(w);
+        layout.write(w);
+        let outer_keep = self.keep_row_with_next;
         for (index, row) in rows.iter().enumerate() {
             self.doc.start_element("w:tr");
-            if index < headers {
-                self.doc.start_element("w:trPr");
-                empty(&mut self.doc, "w:tblHeader");
-                self.doc.end_element();
-            }
+            layout.rows[index].write(&mut self.doc, index < headers);
+            self.keep_row_with_next = outer_keep || layout.rows[index].keep_next;
             for cell in row {
                 let w = &mut self.doc;
                 w.start_element("w:tc");
@@ -589,6 +612,7 @@ impl Body {
             self.doc.end_element();
         }
         self.doc.end_element();
+        self.keep_row_with_next = outer_keep;
         self.needs_paragraph = true;
     }
 
@@ -633,6 +657,9 @@ impl Body {
                 "w:pStyle",
                 if self.notes.writing { "FootnoteText" } else { "Normal" },
             );
+        }
+        if self.keep_row_with_next {
+            empty(w, "w:keepNext");
         }
         let numbered = number.is_some();
         if let Some(id) = number.take() {

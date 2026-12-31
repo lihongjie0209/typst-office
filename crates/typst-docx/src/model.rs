@@ -10,7 +10,7 @@ pub(crate) enum Node {
     Equation(typst_library::foundations::Content),
     Table {
         headers: usize,
-        columns: crate::table::Columns,
+        layout: crate::table::TableLayout,
         rows: Vec<Vec<Cell>>,
     },
     Paragraph {
@@ -20,6 +20,12 @@ pub(crate) enum Node {
         body: Vec<Node>,
     },
     Text(String, RunStyle),
+    CaptionNumber {
+        dest: Location,
+        table: bool,
+        value: i32,
+        style: RunStyle,
+    },
     HeadingNumber {
         dest: Location,
         pattern: typst_library::model::NumberingPattern,

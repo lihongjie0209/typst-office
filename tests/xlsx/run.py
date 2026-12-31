@@ -34,6 +34,13 @@ COMBO = """#excel.workbook(excel.sheet("Sales",
     excel.series("Cost", "C2:C3", kind: "line", secondary: true),
   ), at: "E2"),),
 ))"""
+PIVOT = """#excel.workbook(
+  excel.sheet("Sales", table: excel.table(name: "SalesData",
+    data: ((area: "West", sales: 10), (area: "East", sales: 30), (area: "West", sales: 20)),
+    columns: ((key: "area", title: "Region"), (key: "sales", title: "Amount")),
+  )),
+  excel.pivot("Summary", source: "SalesData", rows: "Region", values: "Amount", aggregate: "sum"),
+)"""
 
 
 def cli(*args, source=None, error=None, cwd=None):
@@ -263,6 +270,156 @@ class XlsxTests(unittest.TestCase):
             self.assertEqual([float(v.text) for v in values.iter(chart + "v")],
                              [4260, 3360, 4200])
         self.assertFalse(expected, "missing charts")
+
+    def test_extra_native_chart_kinds(self):
+        src = """#let plot(kind, anchor) = excel.chart(kind, "A2:A3", (
+  excel.series("Units", "B2:B3"), excel.series("Price", "C2:C3"),
+), at: anchor)
+#excel.workbook(excel.sheet("Sales",
+  excel.row("Day", "Units", "Price"),
+  excel.row(1, 12, 10),
+  excel.row(2, 16, 9),
+  charts: (plot("area", "E2"), plot("stacked-column", "N2"),
+           plot("stacked-bar", "E20"), plot("doughnut", "N20"),
+           plot("radar", "E38"), plot("scatter", "N38")),
+))"""
+        c = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        link, = book.sheets["Sales"].iter(X + "drawing")
+        path = book.related("xl/worksheets/sheet1.xml", link, "drawing")
+        kinds = []
+        for link in book.parts[path].iter(c + "chart"):
+            part = book.parts[book.related(path, link, "chart")]
+            plot = part.find(f".//{c}plotArea")
+            shape, = [s for s in plot if s.tag.endswith("Chart")]
+            kind = shape.tag.removeprefix(c)
+            x, y = ("xVal", "yVal") if kind == "scatterChart" else ("cat", "val")
+            if kind == "barChart":
+                self.assertEqual(shape.find(c + "grouping").get("val"), "stacked")
+                kind += ":" + shape.find(c + "barDir").get("val")
+            kinds.append(kind)
+            series = shape.findall(c + "ser")
+            self.assertEqual(len(series), 2)
+            for ser, col in zip(series, ["B", "C"]):
+                self.assertEqual(ser.findtext(f"{c}{x}//{c}f"), "Sales!$A$2:$A$3")
+                self.assertEqual(ser.findtext(f"{c}{y}//{c}f"), f"Sales!${col}$2:${col}$3")
+        self.assertCountEqual(kinds, ["areaChart", "barChart:col", "barChart:bar",
+                                      "doughnutChart", "radarChart", "scatterChart"])
+
+    def test_scatter_requires_numeric_values_on_both_axes(self):
+        for x, y in [('"A"', "1"), ("1", "false"), ("none", "1"), ("1", 'excel.formula("2+3")')]:
+            with self.subTest(x=x, y=y):
+                self.reject(f"""#excel.workbook(excel.sheet("Plot",
+  excel.row({x}, {y}), excel.row(2, 3),
+  charts: (excel.chart("scatter", "A1:A2", "B1:B2", at: "D1"),),
+))""")
+
+    def test_protected_sheet_with_unlocked_inputs_and_hidden_formulas(self):
+        src = """#excel.workbook(
+  excel.sheet("Input", protect: true, allow-sort: true, allow-filter: true, auto-filter: true,
+    styles: (excel.style("C2:D2", (locked: false, hidden-formula: true)),),
+    excel.row("Units", "Cost", "Total", "Override"),
+    excel.row(excel.cell(3, locked: false), excel.formula("A2*2", hidden-formula: true),
+              excel.formula("A2+B2"), excel.formula("A2", locked: true, hidden-formula: false)),
+  ),
+  excel.sheet("Open", excel.row(1)),
+)"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        self.assertIsNone(book.sheets["Open"].find(X + "sheetProtection"))
+        protection = book.sheets["Input"].find(X + "sheetProtection")
+        self.assertEqual(protection.get("sheet"), "1")
+        self.assertEqual(protection.get("sort"), "0")
+        self.assertEqual(protection.get("autoFilter"), "0")
+        self.assertNotIn("password", protection.attrib)
+        cells = book.cells("Input")
+        for ref, locked, hidden in [("A2", "0", "0"), ("B2", "1", "1"),
+                                    ("C2", "0", "1"), ("D2", "1", "0")]:
+            xf = book.style(cells[ref])
+            if ref != "D2":
+                self.assertEqual(xf.get("applyProtection"), "1")
+            flag = xf.find(X + "protection")
+            flags = flag.attrib if flag is not None else {}
+            self.assertEqual(flags.get("locked", "1"), locked)
+            self.assertEqual(flags.get("hidden", "0"), hidden)
+        self.assertEqual(cells["C2"].findtext(X + "f"), "A2+B2")
+
+    def test_invalid_sheet_protection(self):
+        for option in ["allow-sort", "allow-filter"]:
+            with self.subTest(option=option):
+                self.reject(f'#excel.workbook(excel.sheet("T", {option}: true, excel.row(1)))',
+                            "require protect: true")
+        for key in ["locked", "hidden-formula"]:
+            with self.subTest(key=key):
+                self.reject(f'#excel.workbook(excel.sheet("T", '
+                            f'styles: (excel.style("A1", ({key}: 1,)),)))')
+
+    def test_native_pivot_aggregates_and_cache_links(self):
+        # The two groups differ in size. Averaging their averages would give 22.5, not 20.
+        for aggregate, expected in [("sum", [30, 30, 60]), ("count", [2, 1, 3]),
+                                    ("average", [15, 30, 20])]:
+            with self.subTest(aggregate=aggregate):
+                src = PIVOT.replace('aggregate: "sum"', f'aggregate: "{aggregate}"')
+                book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+                cells = book.cells("Summary")
+                title = aggregate.title() + " of Amount"
+                self.assertEqual(book.string(cells["B1"]), title)
+                self.assertEqual([book.string(cells[f"A{i}"]) for i in range(1, 5)],
+                                 ["Region", "West", "East", "Grand Total"])
+                self.assertEqual([float(cells[f"B{i}"].findtext(X + "v")) for i in range(2, 5)],
+                                 expected)
+
+                cache, = book.book.iter(X + "pivotCache")
+                path = book.related("xl/workbook.xml", cache, "pivotCacheDefinition")
+                definition = book.parts[path]
+                source = definition.find(f"{X}cacheSource/{X}worksheetSource")
+                self.assertEqual(source.get("name"), "SalesData")
+                self.assertEqual([f.get("name") for f in definition.iter(X + "cacheField")],
+                                 ["Region", "Amount"])
+                records = book.parts[book.related(path, definition, "pivotCacheRecords")]
+                labels = [s.get("v") for s in definition.iter(X + "s")]
+                cached = [(labels[int(r.find(X + "x").get("v"))], float(r.find(X + "n").get("v")))
+                          for r in records.findall(X + "r")]
+                self.assertEqual(cached, [("West", 10), ("East", 30), ("West", 20)])
+
+                rels = book.parts["xl/worksheets/_rels/sheet2.xml.rels"]
+                rel, = [r for r in rels if r.get("Type").endswith("/pivotTable")]
+                table_path = posixpath.normpath(posixpath.join("xl/worksheets", rel.get("Target")))
+                table = book.parts[table_path.lstrip("/")]
+                self.assertEqual(table.get("cacheId"), cache.get("cacheId"))
+                self.assertEqual(table.find(X + "location").get("ref"), "A1:B4")
+                self.assertEqual(table.find(f"{X}rowFields/{X}field").get("x"), "0")
+                data = table.find(f"{X}dataFields/{X}dataField")
+                self.assertEqual(data.get("name"), title)
+                self.assertEqual(data.get("fld"), "1")
+                self.assertEqual(data.get("subtotal", "sum"), aggregate)
+
+    def test_pivot_cache_text_and_multiple_sheets(self):
+        src = PIVOT.replace("West", "A&B <West>").replace("East", "_x0041_")
+        src = src.rstrip()[:-1] + """
+  excel.pivot("Count", source: "SalesData", rows: "Region", values: "Amount", aggregate: "count"),
+)"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        caches = list(book.book.iter(X + "pivotCache"))
+        self.assertEqual(len({c.get("cacheId") for c in caches}), 2)
+        for cache in caches:
+            path = book.related("xl/workbook.xml", cache, "pivotCacheDefinition")
+            items = [s.get("v") for s in book.parts[path].iter(X + "s")]
+            self.assertEqual(items, ["A&B <West>", "_x005F_x0041_"])
+        self.assertEqual(book.cells("Count")["B4"].findtext(X + "v"), "3")
+
+    def test_invalid_pivot_source_fields_and_types(self):
+        for key, invalid in [
+            ('source: "SalesData"', 'source: "Missing"'),
+            ('rows: "Region"', 'rows: "area"'),
+            ('values: "Amount"', 'values: "sales"'),
+            ('values: "Amount"', 'values: "Region"'),
+            ('aggregate: "sum"', 'aggregate: "median"'),
+            ('area: "West"', 'area: 123'),
+            ('sales: 10', 'sales: "10"'),
+        ]:
+            with self.subTest(invalid=invalid):
+                self.assertIn(key, PIVOT)
+                self.reject(PIVOT.replace(key, invalid))
 
     def test_invalid_chart_sources_and_anchors(self):
         for option, bad in [

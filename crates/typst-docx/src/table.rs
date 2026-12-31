@@ -3,17 +3,52 @@ use typst_library::foundations::{Fold, Resolve, StyleChain};
 use typst_library::layout::resolve::{Cell, CellGrid, Line, LinePosition};
 use typst_library::layout::{Abs, AlignElem, FixedAlignment, Sides, Size, Sizing};
 use typst_library::model::TableCell;
+use typst_library::text::TextElem;
 use typst_library::visualize::{Paint, Stroke};
 use xmlwriter::XmlWriter;
 
 /// Table dimensions are stored in twentieths of a point. Word sizes auto
 /// columns from their contents, starting at the same weight as a 1fr track.
 #[derive(Debug, Clone)]
-pub(crate) struct Columns {
+pub(crate) struct TableLayout {
     tracks: Vec<(u32, bool)>,
+    pub rows: Vec<RowLayout>,
 }
 
-impl Columns {
+#[derive(Debug, Clone)]
+pub(crate) struct RowLayout {
+    height: Option<Abs>,
+    // A cumulative height for resolving percentage insets on spanning cells.
+    bottom: Abs,
+    cant_split: bool,
+    pub keep_next: bool,
+}
+
+impl RowLayout {
+    pub fn write(&self, w: &mut XmlWriter, header: bool) {
+        if !self.cant_split && self.height.is_none() && !header {
+            return;
+        }
+        w.start_element("w:trPr");
+        if self.cant_split {
+            w.start_element("w:cantSplit");
+            w.end_element();
+        }
+        if let Some(height) = self.height {
+            w.start_element("w:trHeight");
+            w.write_attribute("w:val", &twips(height));
+            w.write_attribute("w:hRule", "exact");
+            w.end_element();
+        }
+        if header {
+            w.start_element("w:tblHeader");
+            w.end_element();
+        }
+        w.end_element();
+    }
+}
+
+impl TableLayout {
     pub fn new(grid: &CellGrid, styles: StyleChain, available: Abs) -> Self {
         let step = if grid.has_gutter { 2 } else { 1 };
         let tracks = grid.cols.iter().step_by(step);
@@ -41,7 +76,48 @@ impl Columns {
                 (twips(width).max(1), track.is_auto())
             })
             .collect();
-        Self { tracks }
+        let page_height = crate::page::Page::new(styles).area().y;
+        let mut bottom = Abs::zero();
+        let mut rows: Vec<_> = grid
+            .rows
+            .iter()
+            .step_by(step)
+            .map(|&row| {
+                let height = match row {
+                    Sizing::Rel(length) => Some(
+                        length.resolve(styles).relative_to(page_height).max(Abs::zero()),
+                    ),
+                    // Leave auto and fractional rows flexible so Word can grow
+                    // them as their contents reflow.
+                    Sizing::Auto | Sizing::Fr(_) => None,
+                };
+                // Estimate one line for percentage insets when Word determines height.
+                bottom += height.unwrap_or_else(|| styles.resolve(TextElem::size));
+                RowLayout {
+                    height,
+                    bottom,
+                    cant_split: false,
+                    keep_next: false,
+                }
+            })
+            .collect();
+
+        // Word controls splitting at row granularity. An unbreakable cell
+        // protects every row in its span and keeps those rows together.
+        let count = grid.non_gutter_column_count();
+        for (index, entry) in grid.entries.iter().enumerate() {
+            if let Some(cell) = entry.as_cell()
+                && !cell.breakable
+            {
+                let start = index / count;
+                let end = start + cell.rowspan.get();
+                for (offset, row) in rows[start..end].iter_mut().enumerate() {
+                    row.cant_split = true;
+                    row.keep_next |= offset + 1 < cell.rowspan.get();
+                }
+            }
+        }
+        Self { tracks, rows }
     }
 
     pub fn write(&self, w: &mut XmlWriter) {
@@ -128,13 +204,13 @@ impl CellStyle {
     pub fn new(
         cell: &Cell,
         grid: &CellGrid,
-        columns: &Columns,
+        layout: &TableLayout,
         x: usize,
         y: usize,
         styles: StyleChain,
     ) -> Self {
         let end = x + cell.colspan.get();
-        let tracks = &columns.tracks[x..end];
+        let tracks = &layout.tracks[x..end];
         let width = tracks.iter().map(|&(width, _)| width).sum();
         let auto = tracks.iter().all(|&(_, auto)| auto);
         let mut borders = cell
@@ -155,7 +231,12 @@ impl CellStyle {
                 align = local.alignment.get(styles).fold(align);
             }
             let cell_width = Abs::pt(f64::from(width) / 20.);
-            let size = Size::new(cell_width, crate::page::Page::new(styles).area().y);
+            // Vertical percentages refer to this cell's entire row span,
+            // not to the page height. Side overrides are folded by Typst
+            // before this point, including the table's inherited insets.
+            let top = if y == 0 { Abs::zero() } else { layout.rows[y - 1].bottom };
+            let bottom = layout.rows[y + cell.rowspan.get() - 1].bottom;
+            let size = Size::new(cell_width, bottom - top);
             insets = elem
                 .inset
                 .get(styles)

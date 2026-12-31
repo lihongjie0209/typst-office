@@ -42,7 +42,7 @@ python3 tests/office.py target/release/typst
   value cells.
 * The exporter limits expanded cells across the workbook to 2,000,000.
   Merges count toward this limit. Memory usage grows with workbook size.
-  Pivot tables, external data and macros are outside this interface.
+  External data and macros are outside this interface.
 
 Select the format by extension or with `-f xlsx`. The CLI rejects compiler
 warnings with `--office-strict`. Library users can compile a
@@ -52,7 +52,10 @@ warnings with `--office-strict`. Library users can compile a
 
 Add a tuple of charts to the sheet. The original single-range form remains supported. Supply
 two same-length vertical ranges on that sheet and a distinct top-left anchor.
-Use `column`, `bar`, `line` or `pie`. Declare every referenced cell in the rows.
+Use `column`, `bar`, `line`, `pie`, `area`, `stacked-column`, `stacked-bar`,
+`doughnut`, `radar` or `scatter`. Declare every referenced cell. For scatter
+charts both coordinates must be numbers, dates or formulas with numeric
+cached results. See `tests/xlsx/chart-gallery.typ` for examples.
 The workbook may contain up to 128 charts and 1,000,000 total points.
 See `tests/xlsx/charts.typ` for a complete example.
 
@@ -172,3 +175,38 @@ Native table headers and totals use Excel's own table formatting.
 Keep at least one column series. Line series share the primary axis unless
 `secondary: true` is set. See `tests/office-code/dashboard.typ` for a report
 that computes the ranges from a variable number of data records.
+
+## Refreshable pivot tables
+
+```typ
+#excel.workbook(
+  excel.sheet("Sales", table: excel.table(
+    name: "Orders",
+    data: ((area: "East", amount: 5), (area: "East", amount: 9)),
+    columns: ((key: "area", title: "Region"), (key: "amount", title: "Sales")),
+  )),
+  excel.pivot("Summary", source: "Orders", rows: "Region", values: "Sales",
+              aggregate: "sum"),
+)
+```
+
+The pivot occupies a dedicated sheet. The source is a named table in the
+same workbook. Select the row and value columns by their exact display
+titles. Each column must contain either nonempty text or numbers throughout.
+Group by one text column and aggregate one numeric column with `sum` (default),
+`count` or `average`. The grand average uses all records. Group labels
+differing only by case are rejected. Refresh in Excel after editing the
+source table. The file contains the underlying data in its pivot cache.
+
+Limits per pivot are 500,000 source cells, 100,000 groups and 16 MiB of
+text. Each workbook allows 16 pivots and 2,000,000 cached cells in total.
+The visible summary also counts toward the workbook cell budget.
+
+## Protected input sheets
+
+Use `protect: true` on the sheet and `locked: false` on editable cells or
+range styles. Locked cells are the default. Use `hidden-formula: true` on
+formula cells to hide their expressions in Excel's formula bar. To allow
+sorting unlocked ranges or using existing filters on a protected sheet,
+set `allow-sort: true` or `allow-filter: true`. Protection has no password
+and does not encrypt the contents. See `tests/office-code/analysis.typ`.

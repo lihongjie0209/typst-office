@@ -7,7 +7,7 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections') {
+    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections','captions') {
         $path = Join-Path $Directory "$name.docx"
         $doc = $word.Documents.Open($path, $false, $true, $false)
         try {
@@ -29,6 +29,27 @@ try {
                 if ($doc.TablesOfContents.Item(1).Range.Paragraphs.Count -lt 2) {
                     throw 'Table of contents update failed'
                 }
+            }
+            if ($name -eq 'captions') {
+                $null = $doc.Fields.Update()
+                $seq = @($doc.Fields | Where-Object { $_.Code.Text -match '^\s*SEQ\s' })
+                $refs = @($doc.Fields | Where-Object { $_.Code.Text -match '^\s*REF\s' })
+                $table = $doc.Tables.Item(1)
+                if ($seq.Count -ne 2 -or $refs.Count -ne 4 -or
+                    $table.Rows.Item(2).Height -ne 30 -or $table.Rows.Item(2).AllowBreakAcrossPages -or
+                    $table.Cell(2,1).LeftPadding -ne 9) { throw 'Caption or table mismatch' }
+                foreach ($field in $refs) {
+                    if ($field.Result.Text -ne '1') { throw 'Broken caption reference' }
+                }
+                $null = $doc.Fields.Add($doc.Range(0,0),-1,'SEQ Figure',$false)
+                # Recalculate sequences, then refresh forward references to them.
+                $null = $doc.Fields.Update()
+                $null = $doc.Fields.Update()
+                $numbers = foreach ($field in $doc.Fields) {
+                    if ($field.Code.Text.Trim().StartsWith('REF ')) { $field.Result.Text }
+                }
+                if (($numbers -join ',') -ne '1,2,2,1') { throw 'Stale or coupled caption counters' }
+                [ordered]@{file='captions';afterInsert=$numbers} | ConvertTo-Json -Compress
             }
             if ($name -eq 'sections') {
                 $first = $doc.Sections.Item(1)
@@ -214,5 +235,35 @@ try {
             throw 'Combination chart or styled totals did not follow edits'
         }
         [ordered]@{file='dashboard';axes=2;updated=330;margin=0.6} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'analysis.xlsx'),0,$true)
+    try {
+        $book.Worksheets.Item(1).Range('C2').Value2 = 180.0
+        $before = @(330,110,3)
+        $after = @(390,130,3)
+        foreach ($i in 0..2) {
+            $sheet = $book.Worksheets.Item($i + 2)
+            $pivot = $sheet.PivotTables().Item(1)
+            if ($sheet.Range('B4').Value2 -ne $before[$i] -or
+                $pivot.SourceData -ne 'Orders' -or !$pivot.RefreshTable() -or
+                $sheet.Range('B4').Value2 -ne $after[$i]) { throw "Pivot refresh failed on sheet $i" }
+        }
+        $form = $book.Worksheets.Item(5)
+        $form.Range('A2').Value2 = 500.0
+        $excel.CalculateFull()
+        if (!$form.ProtectContents -or !$form.Range('C2').Locked -or
+            !$form.Range('C2').FormulaHidden -or $form.Range('C2').Value2 -ne 0.66) {
+            throw 'Protected input or calculation failed'
+        }
+        [ordered]@{file='analysis';before=$before;after=$after;protected=$true} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'chart-gallery.xlsx'),0,$true)
+    try {
+        $charts = $book.Worksheets.Item(1).ChartObjects()
+        $types = foreach ($i in 1..6) { $charts.Item($i).Chart.ChartType }
+        if ($charts.Count -ne 6 -or ($types -join ',') -ne '1,52,58,-4120,-4151,-4169') {
+            throw "Unexpected chart types $types"
+        }
+        [ordered]@{file='chart-gallery';types=$types} | ConvertTo-Json -Compress
     } finally { $book.Close($false) }
 } finally { $excel.Quit() }

@@ -1,4 +1,6 @@
 //! Validate the workbook and serialize typed cells to `SpreadsheetML`.
+mod pivot;
+mod pivot_xml;
 mod print;
 mod rules;
 mod table;
@@ -8,8 +10,8 @@ use std::ops::Range;
 
 use rust_xlsxwriter::{
     Chart, ChartType, Color, DocProperties, ExcelDateTime, Format, FormatAlign,
-    FormatBorder, FormatUnderline, Formula, Workbook, Worksheet, XlsxError,
-    row_col_to_cell,
+    FormatBorder, FormatUnderline, Formula, ProtectionOptions, Workbook, Worksheet,
+    XlsxError, row_col_to_cell,
 };
 use typst_library::foundations::{Array, Datetime, Dict, Value};
 
@@ -56,16 +58,37 @@ pub(crate) fn encode(sheets: &Array) -> Result<Vec<u8>> {
         }
     }
     // Resolve references against the complete workbook, including later sheets.
-    for sheet in sheets {
+    let mut pivots = vec![];
+    let mut cache_cells = 0;
+    for (index, sheet) in sheets.iter().enumerate() {
         let Value::Dict(sheet) = sheet else { unreachable!() };
         let Ok(Value::Str(name)) = sheet.get("name") else { unreachable!() };
         let name = name.as_str();
         let ws = book.add_worksheet();
         ws.set_name(name).map_err(error)?;
+        if sheet.contains("pivot") {
+            if pivots.len() >= 16 {
+                return Err("workbook exceeds 16 pivot tables".into());
+            }
+            let pivot = pivot::prepare(sheets, sheet)
+                .map_err(|err| format!("worksheet `{name}`: {err}"))?;
+            cache_cells += pivot.records.len() * pivot.labels.len();
+            if cache_cells > MAX_CELLS {
+                return Err("workbook exceeds pivot cache cell budget".into());
+            }
+            pivot.write(ws, &mut budget)?;
+            pivots.push((index + 1, pivot));
+            continue;
+        }
         write_sheet(ws, sheet, &mut budget)
             .map_err(|err| format!("worksheet `{name}`: {err}"))?;
     }
-    book.save_to_buffer().map_err(error)
+    let bytes = book.save_to_buffer().map_err(error)?;
+    if pivots.is_empty() {
+        return Ok(bytes);
+    }
+    pivot_xml::attach(bytes, &pivots)
+        .map_err(|e| format!("failed to write pivot tables: {e}"))
 }
 
 #[derive(Default)]
@@ -80,6 +103,8 @@ struct Budget {
     dimensions: usize,
     charts: usize,
     points: usize,
+    // Current sheet's scatter coordinates awaiting numeric cell values.
+    scatter: HashSet<(usize, usize)>,
 }
 
 // A shared array may be applied to many sheets, even when no cells are written.
@@ -96,6 +121,8 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     let mut freeze_rows = 0;
     let mut freeze_cols = 0;
     let mut filter = false;
+    let mut protect = false;
+    let mut protection = ProtectionOptions::default();
     let mut rows = None;
     let mut positioned = None;
     let mut table = None;
@@ -128,6 +155,11 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
                 freeze_cols = *n as u16;
             }
             ("auto-filter", Value::Bool(enabled)) => filter = *enabled,
+            ("protect", Value::Bool(enabled)) => protect = *enabled,
+            ("allow-sort", Value::Bool(enabled)) => protection.sort = *enabled,
+            ("allow-filter", Value::Bool(enabled)) => {
+                protection.use_autofilter = *enabled;
+            }
             ("charts", Value::Array(array)) => charts = Some(array),
             ("heights", Value::Array(array)) if array.len() <= ROWS => {
                 reserve_dimensions(budget, array.len())?;
@@ -194,6 +226,11 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
             }
             _ => return Err(format!("unknown or invalid sheet property `{key}`")),
         }
+    }
+    if protect {
+        ws.protect_with_options(&protection);
+    } else if protection.sort || protection.use_autofilter {
+        return Err("allow-sort and allow-filter require protect: true".into());
     }
     ws.set_freeze_panes(freeze_rows, freeze_cols).map_err(error)?;
     // Without a caller-provided cached value, leave it empty until Excel
@@ -321,6 +358,12 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     if let Some(&(row, col)) = sources.iter().min() {
         return Err(format!(
             "chart range references missing cell {}",
+            row_col_to_cell(row as u32, col as u16)
+        ));
+    }
+    if let Some(&(row, col)) = budget.scatter.iter().min() {
+        return Err(format!(
+            "scatter chart requires a numeric cell or numeric formula result at {}",
             row_col_to_cell(row as u32, col as u16)
         ));
     }
@@ -543,9 +586,15 @@ fn insert_charts(
         };
         let kind = match field("kind")? {
             "column" => ChartType::Column,
+            "stacked-column" => ChartType::ColumnStacked,
             "bar" => ChartType::Bar,
+            "stacked-bar" => ChartType::BarStacked,
             "line" => ChartType::Line,
+            "area" => ChartType::Area,
             "pie" => ChartType::Pie,
+            "doughnut" => ChartType::Doughnut,
+            "radar" => ChartType::Radar,
+            "scatter" => ChartType::Scatter,
             other => return Err(format!("unsupported chart type `{other}`")),
         };
         let categories = SeriesRange::parse(field("categories")?)?;
@@ -575,6 +624,14 @@ fn insert_charts(
             return Err("workbook exceeds 1000000 chart points".into());
         }
         budget.points += count * series.len();
+        // Unlike label-based charts, scatter charts need two numeric axes.
+        // Only the typed cell writer can resolve these coordinates, so table
+        // headers or implicit cells cannot accidentally pass as numeric data.
+        let sources = if matches!(kind, ChartType::Scatter) {
+            &mut budget.scatter
+        } else {
+            &mut *sources
+        };
         sources.extend((categories.first..=categories.last).map(|r| (r, categories.col)));
         let mut chart = Chart::new(kind);
         if !title.is_empty() {
@@ -682,6 +739,10 @@ fn cell_format(props: &Dict) -> Result<(Format, usize, usize)> {
                 format = format.set_underline(FormatUnderline::Single);
             }
             ("wrap", Value::Bool(true)) => format = format.set_text_wrap(),
+            ("locked", Value::Bool(false)) => format = format.set_unlocked(),
+            ("locked", Value::Bool(true)) => format = format.set_locked(),
+            ("hidden-formula", Value::Bool(true)) => format = format.set_hidden(),
+            ("hidden-formula", Value::Bool(false)) => format = format.unset_hidden(),
             ("bold" | "italic" | "underline" | "wrap", Value::Bool(false)) => {}
             ("font-name", Value::Str(name)) => {
                 if name.as_str().trim().is_empty()
@@ -778,6 +839,16 @@ fn write_cell(
     let value = props.get("value").ok();
     let formula = props.get("formula").ok();
     let result = props.get("result").ok();
+    if !budget.scatter.is_empty()
+        && matches!(
+            value.or(result),
+            Some(
+                Value::Int(_) | Value::Float(_) | Value::Decimal(_) | Value::Datetime(_)
+            )
+        )
+    {
+        budget.scatter.remove(&(row, col));
+    }
     let mut date = None;
     if let Some(Value::Datetime(dt)) = value {
         let (serial, default) = datetime(dt)?;

@@ -618,6 +618,83 @@ Next paragraph."""
             self.assertEqual(prop(group, "pos"), position)
             self.assertEqual(content(limit.find(m + "lim")), note)
 
+    def test_native_captions_and_bidirectional_references(self):
+        parts = self.export("""See @second and @sales.
+
+#figure([Chart], caption: [Overview]) <first>
+#figure(table(columns: 2, [Item], [Cost]), caption: [Sales data]) <sales>
+#figure([Chart], caption: [Details]) <second>
+
+Compare @first and @sales.""")
+        doc = parts["word/document.xml"]
+        captions = [p for p in doc.iter(W + "p") if p.find(
+            f"{W}pPr/{W}pStyle[@{W}val='Caption']") is not None]
+        self.assertEqual(len(captions), 3)
+        expected = [("Figure", 1, "Overview"), ("Table", 1, "Sales data"),
+                    ("Figure", 2, "Details")]
+        refs = [f.text.split() for f in doc.iter(W + "instrText") if f.text.strip().startswith("REF ")]
+        self.assertEqual(len(refs), 4)
+        targets = [r[1] for r in refs]
+        self.assertEqual(len(set(targets)), 3)
+        self.assertEqual(targets[1], targets[3])
+        for ref in refs:
+            self.assertIn(r"\h", ref)
+        for p, (kind, number, title), target in zip(captions, expected, [targets[2], targets[1], targets[0]]):
+            self.assertIn(title, text(p))
+            self.assertIn(f"{kind} {number}", text(p).replace("\u00a0", " "))
+            seq, = [f for f in p.iter(W + "instrText") if f.text.strip().startswith("SEQ ")]
+            self.assertEqual(seq.text.split()[:2], ["SEQ", kind])
+            start, = p.findall(f".//{W}bookmarkStart[@{W}name='{target}']")
+            end, = p.findall(f".//{W}bookmarkEnd[@{W}id='{start.get(W + 'id')}']")
+            nodes = list(p.iter())
+            self.assertLess(nodes.index(start), nodes.index(seq))
+            self.assertLess(nodes.index(seq), nodes.index(end))
+        self.assertIsNotNone(parts["word/styles.xml"].find(f"{W}style[@{W}styleId='Caption']"))
+        self.assertIsNotNone(doc.find(f".//{W}tbl"))
+
+    def test_nonstandard_and_unnumbered_captions_keep_text(self):
+        doc = self.export("""#figure([Body], numbering: none, caption: [Unnumbered])
+#figure([Body], numbering: "I", caption: [Roman])""")["word/document.xml"]
+        self.assertNotIn("SEQ", field_names(doc))
+        self.assertIn("Unnumbered", text(doc))
+        self.assertIn("Roman", text(doc))
+
+    def test_table_cell_insets_and_row_pagination(self):
+        doc = self.export("""#table(
+  columns: 2, rows: (auto, 30pt, auto),
+  inset: (left: 3pt, top: 4pt, right: 5pt, bottom: 6pt),
+  table.cell(breakable: false, inset: (left: 9pt))[A], [B],
+  [C], [D], [E], [F],
+)""")["word/document.xml"]
+        first, fixed, auto = doc.iter(W + "tr")
+        self.assertIsNotNone(first.find(f"{W}trPr/{W}cantSplit"))
+        self.assertIsNotNone(fixed.find(f"{W}trPr/{W}cantSplit"))
+        height = fixed.find(f"{W}trPr/{W}trHeight")
+        self.assertEqual(height.get(W + "val"), "600")
+        self.assertEqual(height.get(W + "hRule"), "exact")
+        self.assertIsNone(auto.find(f"{W}trPr/{W}trHeight"))
+        self.assertIsNone(auto.find(f"{W}trPr/{W}cantSplit"))
+        for cell in first.iter(W + "tc"):
+            left = "180" if text(cell) == "A" else "60"
+            margins = cell.find(f"{W}tcPr/{W}tcMar")
+            for key, value in [("left", left), ("top", "80"), ("right", "100"), ("bottom", "120")]:
+                side = margins.find(W + key)
+                self.assertEqual(side.get(W + "type"), "dxa")
+                self.assertEqual(side.get(W + "w"), value)
+
+    def test_unbreakable_spanning_cell_uses_combined_height(self):
+        doc = self.export("""#table(
+  columns: (100pt, 100pt), rows: (30pt, 40pt),
+  table.cell(rowspan: 2, breakable: false, inset: (top: 10%, left: 10%))[A],
+  [B], [C],
+)""")["word/document.xml"]
+        first, second = doc.iter(W + "tr")
+        margins = first.find(f"{W}tc/{W}tcPr/{W}tcMar")
+        self.assertEqual(margins.find(W + "top").get(W + "w"), "140")
+        self.assertEqual(margins.find(W + "left").get(W + "w"), "200")
+        self.assertIsNotNone(first.find(f".//{W}pPr/{W}keepNext"))
+        self.assertIsNone(second.find(f".//{W}pPr/{W}keepNext"))
+
     def test_repeated_header_table_stays_one_native_table_across_pages(self):
         doc = self.fixture("table-header.typ")["word/document.xml"]
         table, = doc.iter(W + "tbl")

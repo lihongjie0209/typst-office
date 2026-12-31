@@ -6,7 +6,9 @@ use typst_library::diag::{At, SourceResult, bail, warning};
 use typst_library::docx::{SectionElem, StyleElem, TemplateElem};
 use typst_library::engine::Engine;
 use typst_library::format::DocumentFormatOptions;
-use typst_library::foundations::{Content, Context, NativeElement, Smart, StyleChain};
+use typst_library::foundations::{
+    Content, Context, NativeElement, Packed, Smart, StyleChain,
+};
 use typst_library::introspection::{
     Counter, Locator, QueryLabelIntrospection, SplitLocator, TagElem,
 };
@@ -18,8 +20,8 @@ use typst_library::loading::Load;
 use typst_library::math::EquationElem;
 use typst_library::model::{
     Destination, DirectLinkElem, DocumentInfo, EnumElem, FigureCaption, FigureElem,
-    FootnoteBody, FootnoteElem, HeadingElem, LinkElem, ListElem, Numbering, OutlineElem,
-    ParElem, RefElem, RefForm, TableElem, TitleElem,
+    FigureKind, FootnoteBody, FootnoteElem, HeadingElem, LinkElem, ListElem, Numbering,
+    OutlineElem, ParElem, RefElem, RefForm, TableElem, TitleElem,
 };
 use typst_library::routines::{Arenas, FragmentKind, RealizationKind};
 use typst_library::text::{
@@ -196,7 +198,7 @@ impl Converter<'_, '_> {
         let available = format
             .available
             .unwrap_or_else(|| crate::page::Page::new(styles).area().x);
-        let columns = crate::table::Columns::new(grid, styles, available);
+        let layout = crate::table::TableLayout::new(grid, styles, available);
         let mut rows = Vec::with_capacity(grid.non_gutter_row_count());
         for (y, entries) in grid.entries.chunks(count).enumerate() {
             let mut row = vec![];
@@ -215,7 +217,7 @@ impl Converter<'_, '_> {
                     Entry::Merged { .. } => continue,
                 };
                 let style =
-                    crate::table::CellStyle::new(cell, grid, &columns, x, origin, styles);
+                    crate::table::CellStyle::new(cell, grid, &layout, x, origin, styles);
                 let format = Format { available: Some(style.content_width()), ..format };
                 let body = if merge == Some(false) {
                     vec![]
@@ -235,7 +237,71 @@ impl Converter<'_, '_> {
             }
             headers = header.range.end.div_ceil(step);
         }
-        Ok(Node::Table { headers, columns, rows })
+        Ok(Node::Table { headers, layout, rows })
+    }
+
+    /// Split out just the counter so a Word SEQ field can be bookmarked
+    /// independently of the localized supplement, separator, and rich body.
+    fn caption(
+        &mut self,
+        elem: &Packed<FigureCaption>,
+        styles: StyleChain,
+        format: Format,
+    ) -> SourceResult<Vec<Node>> {
+        self.quoter = SmartQuoter::new();
+        self.previous = None;
+        if !self.in_note
+            && let (
+                Some(FigureKind::Elem(kind)),
+                Some(Some(supplement)),
+                Some(Some(numbering @ Numbering::Pattern(pattern))),
+                Some(Some(counter)),
+                Some(Some(dest)),
+                Smart::Custom(separator),
+            ) = (
+                &elem.kind,
+                &elem.supplement,
+                &elem.numbering,
+                &elem.counter,
+                &elem.figure_location,
+                elem.separator.get_cloned(styles),
+            )
+            && (*kind == ImageElem::ELEM || *kind == TableElem::ELEM)
+            && let [(prefix, system)] = pattern.pieces.as_slice()
+            && prefix.is_empty()
+            && system.shorthand() == Some("1")
+            && pattern.suffix.is_empty()
+        {
+            let number =
+                counter.display_at(self.engine, *dest, styles, numbering, elem.span());
+            let number = self.engine.delay(number);
+            let mut prefix = supplement.clone();
+            if !prefix.is_empty() {
+                prefix += TextElem::packed('\u{a0}');
+            }
+            let mut body = self.inline(&prefix, styles, format)?;
+            let mut runs = self.inline(&number, styles, format)?;
+            if let [Node::Text(text, style)] = runs.as_slice()
+                && text.as_str() == number.plain_text().as_str()
+                && let Ok(value) = text.parse::<i32>()
+                && value > 0
+            {
+                body.push(Node::CaptionNumber {
+                    dest: *dest,
+                    table: *kind == TableElem::ELEM,
+                    value,
+                    style: style.clone(),
+                });
+            } else {
+                body.append(&mut runs);
+            }
+            body.extend(self.inline(&(separator + elem.body.clone()), styles, format)?);
+            return Ok(body);
+        }
+
+        let caption = elem.realize(self.engine, styles);
+        let content = self.engine.delay(caption);
+        self.inline(&content, styles, format)
     }
 
     fn handle(
@@ -571,9 +637,15 @@ impl Converter<'_, '_> {
             }
             out.extend(self.fragment(&body, styles, format)?);
         } else if let Some(elem) = child.to_packed::<FigureCaption>() {
-            let caption = elem.realize(self.engine, styles);
-            let body = self.engine.delay(caption);
-            out.push(self.paragraph(&body, styles, None, format)?);
+            let body = self.caption(elem, styles, format)?;
+            let id = self.requests.names.len();
+            self.requests.names.push(Spanned::new("Caption".into(), span));
+            out.push(Node::Paragraph {
+                heading: None,
+                layout: None,
+                body,
+                style: Some(id),
+            });
         } else if let Some(elem) = child.to_packed::<FootnoteElem>() {
             match &elem.body {
                 FootnoteBody::Content(body) => {

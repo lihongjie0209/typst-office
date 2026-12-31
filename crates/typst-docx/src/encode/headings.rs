@@ -160,6 +160,8 @@ impl Body {
         let name = anchor(self.bookmark(dest));
         let command = if page {
             format!(r" PAGEREF {name} \h ")
+        } else if self.captions.contains(dest) {
+            format!(r" REF {name} \h ")
         } else if self.headings.pattern.as_ref().is_some_and(strip_affixes) {
             // Typst trims the outer prefix and suffix of a reference.
             format!(r" REF {name} \w \t \h ")
@@ -167,15 +169,25 @@ impl Body {
             // Full context keeps ancestor numbers even for nearby headings.
             format!(r" REF {name} \w \h ")
         };
+        self.field(&command, text, style, true);
+    }
+
+    pub(super) fn field(
+        &mut self,
+        command: &str,
+        text: &str,
+        style: &RunStyle,
+        link: bool,
+    ) {
         field_char(&mut self.doc, "begin");
         self.doc.start_element("w:r");
         self.doc.start_element("w:instrText");
         self.doc.write_attribute("xml:space", "preserve");
-        self.doc.write_text(&command);
+        self.doc.write_text(command);
         self.doc.end_element();
         self.doc.end_element();
         field_char(&mut self.doc, "separate");
-        run(&mut self.doc, text, style, true);
+        run(&mut self.doc, text, style, link);
         field_char(&mut self.doc, "end");
     }
 }

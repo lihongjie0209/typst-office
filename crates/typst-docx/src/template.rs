@@ -175,6 +175,7 @@ fn canonical(name: &str) -> Option<&str> {
     let name = name.split_whitespace().collect::<String>().to_ascii_lowercase();
     match name.as_str() {
         "normal" | "正文" | "標準" => Some("Normal"),
+        "caption" | "题注" | "題注" => Some("Caption"),
         "title" | "标题" | "標題" => Some("Title"),
         _ => {
             let suffix = ["heading", "标题", "標題"]

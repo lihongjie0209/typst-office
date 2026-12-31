@@ -12,6 +12,9 @@ Windows use `./typst.exe`. Office and .NET are optional for compilation.
 ./typst compile --office-strict ledger.typ accounts.xlsx
 ./typst compile --office-strict dashboard.typ metrics.xlsx
 ./typst compile --office-strict sections.typ chapters.docx
+./typst compile --office-strict captions.typ figures.docx
+./typst compile --office-strict analysis.typ orders.xlsx
+./typst compile --office-strict chart-gallery.typ plots.xlsx
 ./typst compile --office-strict sales.typ sales-report.xlsx
 ./typst compile --office-strict charts.typ dashboard.xlsx
 ./typst compile --office-strict branded.typ summary.docx
@@ -37,6 +40,15 @@ totals by address, shares styles across ranges and plots sales and gross
 margin on separate axes. The standalone `sections.typ` shows first and
 even page headers, fixed line spacing and native chapter numbering.
 
+Open `analysis.xlsx` in Excel and edit C2 on the first sheet. Use Refresh All
+to recalculate the next three sheets from the native Orders table. The last
+sheet demonstrates editable inputs and a protected formula. Its sample
+values are independent of the Orders table. Worksheet protection prevents
+accidental edits only. Anyone with the file can read the stored formulas.
+
+Open `captions.docx` in Word and update fields after changing the figures.
+The figure and table sequences are independent.
+
 ## Compatibility
 
 - Word supports headings, footnotes, tables, links, a table of contents,
@@ -49,7 +61,7 @@ even page headers, fixed line spacing and native chapter numbering.
   and advanced layouts can lose information. Word page dimensions and
   margins must fit within 22 inches.
 - Excel requires one `excel.workbook` per file. See `sales.typ` for formulas
-  and `charts.typ` for four native chart types. The enterprise example
+  and `charts.typ` for introductory chart examples and `chart-gallery.typ` for six more types. The enterprise example
   combines a named Excel table, a subtotal and a multi-series chart.
   The rules example illustrates validation, conditional colors and hidden rows. The local A1
   formula subset excludes external references and named ranges. Use ordinary
