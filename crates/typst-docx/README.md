@@ -23,7 +23,7 @@ and a table of contents are supported. Update fields in Word after editing.
 Word limits page width, height and margins to 22 inches each. The exporter
 rejects out-of-range dimensions before writing a file. Word paginates the result. Automatic widths, line breaks and font substitution
 can change the layout. Page ranges and queries that depend on future Word
-page numbers are unavailable. For consecutive decimal heading numbers such as `1.1`, Word manages
+page numbers are unavailable. For consecutive decimal or Chinese heading numbers such as `1.1`, `一、` and `一.一`, Word manages
 up to nine levels. Custom numbering and incompatible counter changes retain
 the Typst text. Word refreshes supported heading references with REF and
 page references with PAGEREF. Readers that skip field updates may show a
@@ -39,6 +39,30 @@ when fixed pagination matters.
 Several regression cases and the styles, math and table-header fixtures come
 from typst-more (5f173f4). See `tests/docx/LICENSE.typst-more`.
 
+
+## Styles in Typst source
+
+Use a shared Typst module with ordinary set and show rules. See
+`tests/office-code/theme.typ` and `review.typ`.
+
+```typ
+#set text(size: 12pt, tracking: 0.5pt)
+#set par(first-line-indent: (amount: 2em, all: true), leading: 6pt,
+         spacing: 8pt, justify: true)
+#set heading(numbering: "一、")
+#show heading: set text(size: 16pt, fill: rgb("#17566b"))
+= 项目概况
+第一段正文。
+```
+
+For body paragraphs, spacing applies before and after the paragraph. Word
+uses font size plus leading as a minimum line height so tall content can
+expand. A simple first-line indent applies to consecutive paragraphs.
+Use `all: true` for the first paragraph too. List markers keep their own
+indentation. Font lists map to Word's Latin and East Asian slots based on
+representative character coverage. Install the intended fonts on both hosts.
+Nested references with a Chinese enumeration comma retain clickable text
+because a Word field update can remove internal punctuation.
 
 ## Reuse Word styles
 

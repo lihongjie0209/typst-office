@@ -216,6 +216,7 @@ fn text(
     } else if let Some(elem) = c.to_packed::<StyledElem>() {
         let styles = StyleChain::new(&elem.styles);
         let mut style = style.clone();
+        crate::convert::apply_fonts(&mut style, styles, engine);
         if styles.has(TextElem::size) {
             style.size_pt = Some(styles.resolve(TextElem::size).to_pt());
         }

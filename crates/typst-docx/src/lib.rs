@@ -8,6 +8,7 @@ mod introspect;
 mod math;
 mod model;
 mod page;
+mod paragraph;
 mod table;
 mod template;
 

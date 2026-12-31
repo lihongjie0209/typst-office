@@ -242,6 +242,74 @@ class DocxTests(unittest.TestCase):
         self.assertIn("Section 2.1", text(doc).replace("\u00a0", " "))
         self.assertIn("Section 1.1", text(doc).replace("\u00a0", " "))
 
+    def test_chinese_numbering_keeps_titles_and_references_editable(self):
+        parts = self.export("""#set heading(numbering: "一.一")
+= 概况
+== 进展 <progress>
+See @progress.""")
+        doc = parts["word/document.xml"]
+        numbering = parts["word/numbering.xml"]
+        headings = [p for p in doc.iter(W + "p") if p.find(f"{W}pPr/{W}numPr") is not None]
+        self.assertEqual([text(p) for p in headings], ["概况", "进展"])
+        for level, p in enumerate(headings):
+            props = p.find(f"{W}pPr/{W}numPr")
+            self.assertEqual(props.find(W + "ilvl").get(W + "val"), str(level))
+            num_id = props.find(W + "numId").get(W + "val")
+            num = numbering.find(f"{W}num[@{W}numId='{num_id}']")
+            abstract = num.find(W + "abstractNumId").get(W + "val")
+            definition = numbering.find(f"{W}abstractNum[@{W}abstractNumId='{abstract}']")
+            lvl = definition.find(f"{W}lvl[@{W}ilvl='{level}']")
+            self.assertEqual(lvl.find(W + "numFmt").get(W + "val"), "chineseCountingThousand")
+            self.assertEqual(lvl.find(W + "lvlText").get(W + "val"), ["%1", "%1.%2"][level])
+        self.assertIn("REF", field_names(doc))
+
+    def test_paragraph_indentation_and_spacing(self):
+        doc = self.export("""#set text(size: 12pt)
+#set par(first-line-indent: 2em, leading: 4pt, spacing: 6pt, justify: true)
+First
+
+Second""")["word/document.xml"]
+        first, second = [p.find(W + "pPr") for p in doc.iter(W + "p") if text(p)]
+        indent = first.find(W + "ind")
+        if indent is not None:
+            self.assertEqual(indent.get(W + "firstLine", "0"), "0")
+        self.assertEqual(second.find(W + "ind").get(W + "firstLine"), "480")
+        for props in [first, second]:
+            spacing = props.find(W + "spacing")
+            self.assertEqual(spacing.get(W + "before"), "120")
+            self.assertEqual(spacing.get(W + "after"), "120")
+            self.assertEqual(spacing.get(W + "line"), "320")
+            self.assertEqual(spacing.get(W + "lineRule"), "atLeast")
+            self.assertEqual(props.find(W + "jc").get(W + "val"), "both")
+
+    def test_first_paragraph_and_hanging_indents(self):
+        for settings, expected in [
+            ("first-line-indent: (amount: 15pt, all: true)", {"firstLine": "300"}),
+            ("hanging-indent: 9pt", {"left": "180", "hanging": "180"}),
+        ]:
+            with self.subTest(settings=settings):
+                doc = self.export(f"#set par({settings})\nBody")["word/document.xml"]
+                indent = doc.find(f".//{W}pPr/{W}ind")
+                for key, value in expected.items():
+                    self.assertEqual(indent.get(W + key), value)
+
+    def test_font_fallback_tracking_and_heading_show_rule(self):
+        doc = self.export("""#set text(font: ("Libertinus Serif", "SimSun"), size: 12pt, tracking: 0.5pt)
+#show heading: set text(size: 19pt)
+= Title
+Body #text(tracking: -0.25pt)[Tight]""")["word/document.xml"]
+        props = {text(r).strip(): r.find(W + "rPr") for r in doc.iter(W + "r")}
+        for name, size, tracking in [("Title", "38", "10"), ("Body", "24", "10"),
+                                     ("Tight", "24", "-5")]:
+            with self.subTest(name=name):
+                run = props[name]
+                fonts = run.find(W + "rFonts")
+                for key in ("ascii", "hAnsi"):
+                    self.assertEqual(fonts.get(W + key).lower(), "libertinus serif")
+                self.assertEqual(fonts.get(W + "eastAsia").lower(), "simsun")
+                self.assertEqual(run.find(W + "spacing").get(W + "val"), tracking)
+                self.assertEqual(run.find(W + "sz").get(W + "val"), size)
+
     def test_page_selection(self):
         self.cli(
             "compile", "--format", "docx",

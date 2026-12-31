@@ -15,6 +15,7 @@ pub(crate) enum Node {
     },
     Paragraph {
         heading: Option<usize>,
+        layout: Option<crate::paragraph::ParagraphLayout>,
         style: Option<usize>,
         body: Vec<Node>,
     },
@@ -74,6 +75,8 @@ pub(crate) struct RunStyle {
     pub code: bool,
     pub size_pt: Option<f64>,
     pub font: Option<String>,
+    pub east_asian_font: Option<String>,
+    pub tracking_twips: Option<i16>,
     pub color: Option<String>,
 }
 

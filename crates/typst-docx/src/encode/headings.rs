@@ -1,4 +1,4 @@
-//! Editable decimal heading numbers and references to their paragraphs.
+//! Editable decimal and Chinese heading numbers and references to their paragraphs.
 
 use std::collections::HashSet;
 
@@ -14,9 +14,28 @@ pub(super) const NUM_ID: usize = 1;
 /// Only replace patterns that Word can reproduce exactly. Typst repeats
 /// the final component for deeper headings and supports arbitrary separators.
 pub(crate) fn supported(pattern: &NumberingPattern) -> bool {
-    pattern.apply(None, &[1, 2, 3, 4, 5, 6, 7, 8, 9]).is_ok_and(|s| {
-        matches!(s.as_str(), "1.2.3.4.5.6.7.8.9" | "1.2.3.4.5.6.7.8.9." | "123456789")
-    })
+    let Some((first, system)) = pattern.pieces.first() else { return false };
+    if !first.is_empty() || !matches!(system.shorthand(), Some("1" | "一")) {
+        return false;
+    }
+    if pattern.suffix == "、" {
+        return chinese(pattern) && pattern.pieces.len() == 1;
+    }
+    matches!(pattern.suffix.as_str(), "" | ".")
+        && pattern
+            .pieces
+            .iter()
+            .skip(1)
+            .all(|(prefix, other)| other == system && matches!(prefix.as_str(), "" | "."))
+}
+
+/// Word's Chinese counting style uses 〇 for internal zeros, whereas Typst
+/// writes 零. Keep larger numbers as text when this distinction matters.
+fn chinese(pattern: &NumberingPattern) -> bool {
+    pattern
+        .pieces
+        .first()
+        .is_some_and(|(_, system)| system.shorthand() == Some("一"))
 }
 
 #[derive(Default)]
@@ -47,6 +66,9 @@ impl Headings {
             let mut next = counters.clone();
             next.resize(*level, 0);
             next[level - 1] += 1;
+            if chinese(pattern) && text.contains('零') {
+                continue;
+            }
             if pattern.apply(None, &next).is_ok_and(|s| s.as_str() == text) {
                 result.pattern.get_or_insert_with(|| pattern.clone());
                 result.targets.insert(*dest);
@@ -62,6 +84,7 @@ impl Headings {
 
     pub fn write(&self, w: &mut XmlWriter) {
         let Some(pattern) = &self.pattern else { return };
+        let format = if chinese(pattern) { "chineseCountingThousand" } else { "decimal" };
         w.start_element("w:abstractNum");
         w.write_attribute("w:abstractNumId", "2");
         val(w, "w:multiLevelType", "multilevel");
@@ -69,18 +92,22 @@ impl Headings {
             w.start_element("w:lvl");
             w.write_attribute("w:ilvl", &(level - 1));
             val(w, "w:start", 1);
-            val(w, "w:numFmt", "decimal");
+            val(w, "w:numFmt", format);
             val(w, "w:suff", "space");
-            // Using a distinct digit per level preserves both separators
-            // and the optional trailing punctuation of the Typst pattern.
+            // Each component renders as one character for the first nine
+            // digits. Keep the separators and trailing punctuation verbatim.
             let digits = &[1, 2, 3, 4, 5, 6, 7, 8, 9][..level];
             let rendered = pattern.apply(None, digits).unwrap();
             let mut label = String::new();
+            let mut digit = b'1';
             for c in rendered.chars() {
-                if c.is_ascii_digit() {
+                if matches!(c, '.' | '、') {
+                    label.push(c);
+                } else {
                     label.push('%');
+                    label.push(char::from(digit));
+                    digit += 1;
                 }
-                label.push(c);
             }
             val(w, "w:lvlText", label);
             val(w, "w:lvlJc", "left");
@@ -120,6 +147,9 @@ impl Body {
         let name = anchor(self.bookmark(dest));
         let command = if page {
             format!(r" PAGEREF {name} \h ")
+        } else if self.headings.pattern.as_ref().is_some_and(|p| p.suffix == "、") {
+            // Strip trailing Chinese punctuation from a single-level reference.
+            format!(r" REF {name} \w \t \h ")
         } else {
             // Full context keeps ancestor numbers even for nearby headings.
             format!(r" REF {name} \w \h ")

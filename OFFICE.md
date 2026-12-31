@@ -7,7 +7,9 @@ Extract it and run the following commands in the package directory. On
 Windows use `./typst.exe`. Office and .NET are optional for compilation.
 
 ```sh
-./typst compile --office-strict office.typ report.docx
+./typst compile --office-strict review.typ report.docx
+./typst compile review.typ report.pdf
+./typst compile --office-strict ledger.typ accounts.xlsx
 ./typst compile --office-strict sales.typ sales-report.xlsx
 ./typst compile --office-strict charts.typ dashboard.xlsx
 ./typst compile --office-strict branded.typ summary.docx
@@ -15,8 +17,23 @@ Windows use `./typst.exe`. Office and .NET are optional for compilation.
 ./typst compile --office-strict rules.typ scorecard.xlsx
 ```
 
+## Maintain styles and data in Typst
+
+Edit `theme.typ` to change the primary color and title size across the report
+and workbook. Edit `data.typ` to change the regions and amounts in both.
+Compile `review.typ` for PDF or Word and `ledger.typ` for Excel. These four
+source files work together without an external template. Install a Chinese
+font for PDF text. In the repository, see [tests/office-code](https://github.com/lihongjie0209/typst-office/tree/main/tests/office-code).
+
+The report uses Chinese heading numbers, explicit indentation and spacing.
+The workbook places two native tables under a merged title and repeats the
+first three rows on printed pages. Use the workbook for editing and the PDF
+when the printed page layout must remain fixed.
+
+## Compatibility
+
 - Word supports headings, footnotes, tables, links, a table of contents,
-  live decimal heading numbering, REF and PAGEREF fields, and common editable
+  live decimal and Chinese heading numbering, REF and PAGEREF fields, and common editable
   equations. See fields.typ. Update fields in Word after reordering sections.
   Use `--docx-template company.docx` or a source-level `#docx.template` directive
   to import styles. See branded.typ and reference.docx for a named style example.

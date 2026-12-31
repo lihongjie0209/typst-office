@@ -34,6 +34,13 @@ with tempfile.TemporaryDirectory() as tmp:
             target = package / (fixture + "." + ext)
             subprocess.run([binary, "compile", source, target], check=True)
             target.chmod(0o644)
+    # Keep imports relative so both examples use the same data and theme.
+    for path in Path("tests/office-code").glob("*.typ"):
+        shutil.copy2(path, package)
+    for example, ext in (("review", "docx"), ("ledger", "xlsx")):
+        subprocess.run([binary, "compile", "--office-strict", example + ".typ",
+                        example + "." + ext], cwd=package, check=True)
+        (package / (example + "." + ext)).chmod(0o644)
     # Add a reusable style to a real DOCX so the template demo is self-contained.
     reference = package / "reference.docx"
     notice = """<w:style w:type="paragraph" w:customStyle="1" w:styleId="Notice">
@@ -59,7 +66,8 @@ with tempfile.TemporaryDirectory() as tmp:
     extracted = Path(tmp) / "unpacked"
     shutil.unpack_archive(archive, extracted)
     root = extracted / name
-    for example, ext in (("office", "docx"), ("branded", "docx"), ("enterprise", "xlsx")):
+    for example, ext in (("office", "docx"), ("branded", "docx"), ("enterprise", "xlsx"),
+                         ("review", "docx"), ("ledger", "xlsx")):
         subprocess.run([root / binary.name, "compile", "--office-strict",
                         example + ".typ", "check." + ext], cwd=root, check=True)
         if (root / ("check." + ext)).read_bytes() != (root / (example + "." + ext)).read_bytes():

@@ -1,8 +1,10 @@
 //! Validate the workbook and serialize typed cells to `SpreadsheetML`.
+mod print;
 mod rules;
 mod table;
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use rust_xlsxwriter::{
     Chart, ChartType, Color, DocProperties, ExcelDateTime, Format, FormatAlign,
@@ -93,11 +95,13 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     let mut filter = false;
     let mut rows = None;
     let mut table = None;
+    let mut tables = None;
     let mut charts = None;
     let mut dimensions = Dimensions::default();
     for (key, value) in sheet {
         match (key.as_str(), value) {
             ("name", _) => {}
+            ("print", Value::Dict(spec)) => print::apply(ws, spec)?,
             ("validations", Value::Array(array)) => {
                 rules::validations(ws, array, &mut budget.rules)?;
             }
@@ -105,6 +109,9 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
                 rules::conditions(ws, array, &mut budget.rules)?;
             }
             ("table", Value::Dict(spec)) => table = Some(spec),
+            ("tables", Value::Array(specs)) => {
+                tables = (!specs.is_empty()).then_some(specs);
+            }
             ("rows", Value::Array(array)) => rows = Some(array),
             ("freeze-rows", Value::Int(n)) if (0..ROWS as i64).contains(n) => {
                 freeze_rows = *n as u32;
@@ -194,12 +201,20 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
         insert_charts(ws, charts, &dimensions, budget, &mut sources)?;
     }
 
-    if let Some(spec) = table {
-        if !rows.is_empty() || filter {
-            return Err("cannot combine a table with rows or auto-filter: true".into());
-        }
-        table::write(ws, spec, budget, &mut sources)?;
+    if table.is_some() && tables.is_some() {
+        return Err("cannot combine table and tables".into());
     }
+    if table.is_some() && (!rows.is_empty() || filter) {
+        return Err("cannot combine a table with rows or auto-filter: true".into());
+    }
+    if tables.is_some() && filter {
+        return Err("cannot combine tables with auto-filter: true".into());
+    }
+
+    // Positional cells arrive in row order, so each column's occupied
+    // intervals are sorted and disjoint, including vertical merges.
+    let mut occupied: Vec<Vec<Range<usize>>> =
+        if tables.is_some() && !rows.is_empty() { vec![vec![]; COLS] } else { vec![] };
 
     // For each column track the first row available after a spanning cell.
     let mut free = vec![0_usize; COLS];
@@ -216,7 +231,8 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
             if col == COLS {
                 return Err(format!("row {} exceeds {COLS} columns", row + 1));
             }
-            let span = write_cell(ws, row, col, cell, &mut free, budget, filter)
+            let remaining = &mut free[col..];
+            let span = write_cell(ws, row, col, cell, remaining, budget, filter)
                 .map_err(|err| {
                     format!("{}: {err}", row_col_to_cell(row as u32, col as u16))
                 })?;
@@ -225,12 +241,35 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
             if !sources.is_empty() {
                 sources.remove(&(row, col));
             }
+            if !occupied.is_empty() {
+                for column in &mut occupied[col..col + span] {
+                    if let Some(last) = column.last_mut()
+                        && last.end == row
+                    {
+                        last.end = free[col];
+                    } else {
+                        column.push(row..free[col]);
+                    }
+                }
+            }
             col += span;
         }
         if row == 0 && filter && col == 0 {
             return Err("auto-filter needs a header row".into());
         }
         width = width.max(col);
+    }
+    if let Some(spec) = table {
+        table::write(ws, spec, budget, &mut sources, &occupied)?;
+    }
+    if let Some(specs) = tables {
+        for (index, spec) in specs.iter().enumerate() {
+            let Value::Dict(spec) = spec else {
+                return Err(format!("expected a table at index {index}"));
+            };
+            table::write(ws, spec, budget, &mut sources, &occupied)
+                .map_err(|err| format!("table at index {index}: {err}"))?;
+        }
     }
     if let Some(&(row, col)) = sources.iter().min() {
         return Err(format!(
@@ -496,6 +535,7 @@ fn write_cell(
     row: usize,
     col: usize,
     cell: &Value,
+    // Available rows for this column and those to its right.
     free: &mut [usize],
     budget: &mut Budget,
     filter: bool,
@@ -577,13 +617,13 @@ fn write_cell(
     }
     let right = col + colspan;
     let bottom = row + rowspan;
-    if right > COLS || bottom > ROWS {
+    if right > COLS || bottom > ROWS || colspan > free.len() {
         return Err("cell span exceeds worksheet bounds".into());
     }
-    if free[col..right].iter().any(|&next| next > row) {
+    if free[..colspan].iter().any(|&next| next > row) {
         return Err("cell span overlaps a prior merged range".into());
     }
-    free[col..right].fill(bottom);
+    free[..colspan].fill(bottom);
     if colspan > (MAX_CELLS - budget.cells) / rowspan {
         return Err(format!("workbook exceeds {MAX_CELLS} expanded cells"));
     }

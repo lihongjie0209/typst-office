@@ -120,7 +120,12 @@ pub fn render(
         .to_packed::<EquationElem>()
         .is_some_and(|eq| eq.block.get(styles))
     {
-        Ok(Node::Paragraph { heading: None, style: None, body: vec![image] })
+        Ok(Node::Paragraph {
+            heading: None,
+            layout: None,
+            style: None,
+            body: vec![image],
+        })
     } else {
         Ok(image)
     }

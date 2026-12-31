@@ -23,6 +23,30 @@ class OfficeOutputTests(unittest.TestCase):
         self.assertFalse(p.stdout)
         return p.stderr
 
+    def test_shared_theme(self):
+        # Edit a single source file, then inspect the native colors in both exports.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for source in (ROOT / "office-code").glob("*.typ"):
+                (root / source.name).write_bytes(source.read_bytes())
+            theme = root / "theme.typ"
+            theme.write_bytes(theme.read_bytes().replace(b"17566b", b"922a41"))
+            data = root / "data.typ"
+            data.write_bytes(data.read_bytes().replace(b"sales: 120", b"sales: 130"))
+            for example, ext, part in (("review", "docx", "word/document.xml"),
+                                       ("ledger", "xlsx", "xl/styles.xml")):
+                target = root / (example + "." + ext)
+                self.compile("--office-strict", root / (example + ".typ"), target, success=True)
+                with zipfile.ZipFile(target) as output:
+                    self.assertIn(b"922A41", output.read(part))
+                    if ext == "docx":
+                        self.assertIn(b"280", output.read(part))
+                        self.assertIn(b' w:val="20"', output.read("word/header1.xml"))
+                    else:
+                        self.assertIn(b"<v>130</v>", output.read("xl/worksheets/sheet1.xml"))
+                if dest := os.getenv("TYPST_OFFICE_CASES"):
+                    (Path(dest) / target.name).write_bytes(target.read_bytes())
+
     def test_strict_preserves_destination(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "out.docx"

@@ -12,6 +12,7 @@ pub(super) fn module() -> Module {
     let mut scope = Scope::deduplicating();
     scope.define_elem::<WorkbookElem>();
     scope.define_func::<sheet>();
+    scope.define_func::<print>();
     scope.define_func::<chart>();
     scope.define_func::<series>();
     scope.define_func::<table>();
@@ -79,6 +80,9 @@ pub fn sheet(
     #[named]
     #[default(false)]
     auto_filter: bool,
+    /// Page setup and print ranges created with `excel.print`.
+    #[named]
+    print: Option<Dict>,
     /// Native charts referencing cells in this worksheet.
     #[named]
     #[default]
@@ -91,10 +95,16 @@ pub fn sheet(
     #[named]
     #[default]
     conditions: Array,
-    /// A native data table starting at A1. This replaces positional rows
+    /// A single native data table. This replaces positional rows
     /// and supplies its own filter controls.
     #[named]
     table: Option<Dict>,
+    /// Native tables positioned using `excel.table`'s `at` property. Their
+    /// ranges must be separate from each other and any positional rows.
+    /// Each table supplies its own filter controls.
+    #[named]
+    #[default]
+    tables: Array,
 ) -> Dict {
     let mut props = dict! {
         "name" => name,
@@ -110,6 +120,12 @@ pub fn sheet(
         "validations" => validations,
         "conditions" => conditions,
     };
+    if let Some(settings) = print {
+        props.insert("print".into(), Value::Dict(settings));
+    }
+    if !tables.is_empty() {
+        props.insert("tables".into(), Value::Array(tables));
+    }
     if let Some(spec) = table {
         props.insert("table".into(), Value::Dict(spec));
     }
@@ -133,12 +149,66 @@ pub fn table(
     /// A unique workbook-wide Excel table name.
     #[named]
     name: Option<Str>,
+    /// The top left cell of the header row, in local A1 notation.
+    #[named]
+    #[default("A1".into())]
+    at: Str,
 ) -> StrResult<Dict> {
     Ok(dict! {
         "data" => data.ok_or("missing table data")?,
         "columns" => columns.ok_or("missing table columns")?,
         "name" => name.ok_or("missing table name")?,
+        "at" => at,
     })
+}
+
+/// Configures page setup for a worksheet.
+///
+/// Use either a fixed percentage or page counts. When only one page
+/// count is given, the other dimension can span as many pages as needed.
+#[func(since = "unreleased")]
+pub fn print(
+    /// One of `"a3"`, `"a4"`, `"a5"`, `"letter"`, `"legal"`, or `"tabloid"`.
+    #[named]
+    paper: Option<Str>,
+    /// Either `"portrait"` or `"landscape"`.
+    #[named]
+    orientation: Option<Str>,
+    /// A local cell or rectangular range, for example `"A1:G20"`.
+    #[named]
+    area: Option<Str>,
+    /// Rows to repeat at the top of each page, for example `"1:2"`.
+    #[named]
+    repeat_rows: Option<Str>,
+    /// Columns to repeat on the left of each page, for example `"A:B"`.
+    #[named]
+    repeat_columns: Option<Str>,
+    /// Number of pages across, or zero for automatic.
+    #[named]
+    fit_width: Option<i64>,
+    /// Number of pages down, or zero for automatic.
+    #[named]
+    fit_height: Option<i64>,
+    /// A fixed percentage from 10 to 400.
+    #[named]
+    scale: Option<i64>,
+) -> Dict {
+    let mut props = Dict::new();
+    for (name, value) in [
+        ("paper", paper.map(Value::Str)),
+        ("orientation", orientation.map(Value::Str)),
+        ("area", area.map(Value::Str)),
+        ("repeat-rows", repeat_rows.map(Value::Str)),
+        ("repeat-columns", repeat_columns.map(Value::Str)),
+        ("fit-width", fit_width.map(Value::Int)),
+        ("fit-height", fit_height.map(Value::Int)),
+        ("scale", scale.map(Value::Int)),
+    ] {
+        if let Some(value) = value {
+            props.insert(name.into(), value);
+        }
+    }
+    props
 }
 
 /// Restricts new entries in a worksheet range using an Excel validation rule.

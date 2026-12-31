@@ -1,6 +1,7 @@
 //! Convert realized Typst content into editable Word document nodes.
 
 use comemo::Track;
+use typst_library::World;
 use typst_library::diag::{At, SourceResult, bail, warning};
 use typst_library::docx::{StyleElem, TemplateElem};
 use typst_library::engine::Engine;
@@ -165,7 +166,7 @@ impl Converter<'_, '_> {
             styles,
             Format { heading: heading.is_some(), ..format },
         )?;
-        Ok(Node::Paragraph { heading, body, style: None })
+        Ok(Node::Paragraph { heading, layout: None, body, style: None })
     }
 
     /// Convert the resolved table grid so explicit cell positions, gutters and
@@ -243,7 +244,12 @@ impl Converter<'_, '_> {
                 format,
             )?;
             if matches!(kind, FragmentKind::Inline) {
-                out.push(Node::Paragraph { heading: None, style: Some(id), body: nodes });
+                out.push(Node::Paragraph {
+                    heading: None,
+                    layout: None,
+                    style: Some(id),
+                    body: nodes,
+                });
                 return Ok(());
             }
             for node in &mut nodes {
@@ -257,7 +263,18 @@ impl Converter<'_, '_> {
             }
             out.extend(nodes);
         } else if let Some(elem) = child.to_packed::<ParElem>() {
-            out.push(self.paragraph(&elem.body, styles, None, format)?);
+            let previous = out.iter().rev().find(|node| !matches!(node, Node::Tag(_)));
+            let consecutive =
+                matches!(previous, Some(Node::Paragraph { layout: Some(_), .. }));
+            let mut paragraph = self.paragraph(&elem.body, styles, None, format)?;
+            if let Node::Paragraph { layout, .. } = &mut paragraph {
+                *layout = Some(crate::paragraph::ParagraphLayout::new(
+                    elem,
+                    styles,
+                    consecutive,
+                ));
+            }
+            out.push(paragraph);
         } else if let Some(elem) = child.to_packed::<HeadingElem>() {
             let mut body = elem.body.clone();
             let mut marker = None;
@@ -384,7 +401,12 @@ impl Converter<'_, '_> {
                 body.extend(self.inline(&line.clone().pack(), styles, code)?);
             }
             if elem.block.get(styles) {
-                out.push(Node::Paragraph { heading: None, style: None, body });
+                out.push(Node::Paragraph {
+                    heading: None,
+                    layout: None,
+                    style: None,
+                    body,
+                });
             } else {
                 out.extend(body);
             }
@@ -453,7 +475,11 @@ impl Converter<'_, '_> {
                 let start = last.rfind('\u{a0}').map_or(0, |i| i + '\u{a0}'.len_utf8());
                 let suffix = &last[start..];
                 if !suffix.is_empty()
-                    && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    // A nested Chinese reference with a 、 separator must
+                    // stay text. Word's REF \t strips internal punctuation too.
+                    && suffix.chars().all(|c| {
+                        c.is_ascii_digit() || ".一二三四五六七八九十百千万亿".contains(c)
+                    })
                 {
                     let text = last.split_off(start);
                     let style = style.clone();
@@ -480,6 +506,7 @@ impl Converter<'_, '_> {
             if elem.block.get(styles) {
                 out.push(Node::Paragraph {
                     heading: None,
+                    layout: None,
                     style: None,
                     body: vec![equation],
                 });
@@ -594,31 +621,31 @@ impl Converter<'_, '_> {
         }
         self.previous = text.chars().next_back();
         let variant = text::variant(styles);
-        let style = RunStyle {
+        // Built-in heading sizes are detached show-set properties. Let Word's
+        // heading style control these, but keep explicit Typst overrides.
+        let size = styles.entries().find(|entry| {
+            entry
+                .property()
+                .is_some_and(|prop| prop.is(TextElem::ELEM, TextElem::size.index()))
+        });
+        let mut style = RunStyle {
             bold: variant.weight >= FontWeight::SEMIBOLD,
             italic: variant.style != FontStyle::Normal,
             underline: format.underline,
             strike: format.strike,
             code: format.code,
-            size_pt: (!format.heading && styles.has(TextElem::size))
-                .then(|| styles.resolve(TextElem::size).to_pt()),
-            font: styles
-                .has(TextElem::font)
-                .then(|| {
-                    styles
-                        .get_ref(TextElem::font)
-                        .0
-                        .first()
-                        .map(|font| font.as_str().to_owned())
-                })
-                .flatten(),
+            size_pt: size
+                .filter(|entry| !format.heading || !entry.span().is_detached())
+                .map(|_| styles.resolve(TextElem::size).to_pt()),
             color: match styles.get_ref(TextElem::fill) {
                 Paint::Solid(color) if styles.has(TextElem::fill) => {
                     Some(color.to_hex()[1..7].to_ascii_uppercase())
                 }
                 _ => None,
             },
+            ..RunStyle::default()
         };
+        apply_fonts(&mut style, styles, self.engine);
         if let Some(Node::Text(previous, previous_style)) = out.last_mut()
             && *previous_style == style
         {
@@ -626,5 +653,54 @@ impl Converter<'_, '_> {
         } else {
             out.push(Node::Text(text, style));
         }
+    }
+}
+
+/// Map a Typst fallback list to Word's script-specific font slots. Use
+/// representative characters because each slot can hold only one family.
+pub(crate) fn apply_fonts(style: &mut RunStyle, styles: StyleChain, engine: &Engine) {
+    if styles.has(TextElem::tracking) {
+        let twips = styles.resolve(TextElem::tracking).to_pt() * 20.;
+        style.tracking_twips = Some(twips.round().clamp(-31680., 31680.) as i16);
+    }
+    if !styles.has(TextElem::font) {
+        return;
+    }
+    let families = &styles.get_ref(TextElem::font).0;
+    let Some(first) = families.first() else { return };
+    let latin = families
+        .iter()
+        .find(|family| family.covers().is_none_or(|regex| regex.is_match("A")))
+        .unwrap_or(first);
+    style.font = Some(latin.as_str().to_owned());
+    style.east_asian_font = None;
+    if families.len() == 1 {
+        return;
+    }
+
+    // The recipient may have fonts absent on the build host. If no matching
+    // face is installed, prefer the next unrestricted family after Latin.
+    let book = engine.world.book();
+    let variant = text::variant(styles);
+    let mut fallback = None;
+    let east = families
+        .iter()
+        .find(|family| {
+            if family.covers().is_some_and(|regex| !regex.is_match("中")) {
+                return false;
+            }
+            if let Some(info) =
+                book.select(family.as_str(), variant).and_then(|id| book.info(id))
+            {
+                return info.coverage.contains('中' as u32);
+            }
+            if family.as_str() != latin.as_str() && fallback.is_none() {
+                fallback = Some(*family);
+            }
+            false
+        })
+        .or(fallback);
+    if let Some(family) = east.filter(|family| family.as_str() != latin.as_str()) {
+        style.east_asian_font = Some(family.as_str().to_owned());
     }
 }

@@ -1,24 +1,34 @@
 //! Structured Excel tables. Keep the column order independent of dictionary
 //! iteration order, and use the ordinary cell writer for all record values.
 use std::collections::HashSet;
+use std::ops::Range;
 
 use rust_xlsxwriter::{Format, Table, TableColumn, TableFunction, Worksheet, check_name};
 use typst_library::foundations::{Dict, Value, dict};
 
-use super::{Budget, COLS, MAX_CELLS, ROWS, Result, check_text, error, write_cell};
+use super::{
+    Budget, COLS, MAX_CELLS, ROWS, Result, address, check_text, error, write_cell,
+};
 
 pub(super) fn write(
     ws: &mut Worksheet,
     spec: &Dict,
     budget: &mut Budget,
     sources: &mut HashSet<(usize, usize)>,
+    occupied: &[Vec<Range<usize>>],
 ) -> Result<()> {
     let (Ok(Value::Str(name)), Ok(Value::Array(data)), Ok(Value::Array(columns))) =
         (spec.get("name"), spec.get("data"), spec.get("columns"))
     else {
         return Err("expected a table with name, data and columns".into());
     };
-    if spec.len() != 3 {
+    let (top, left) = match spec.get("at") {
+        Ok(Value::Str(at)) => address(at.as_str())
+            .map_err(|_| format!("invalid table cell reference `{at}`"))?,
+        Ok(_) => return Err("expected a string for table anchor".into()),
+        Err(_) => (0, 0),
+    };
+    if spec.len() != 3 + usize::from(spec.contains("at")) {
         return Err("unknown table property".into());
     }
     let name = name.as_str();
@@ -35,7 +45,7 @@ pub(super) fn write(
     if data.is_empty() || columns.is_empty() {
         return Err("table data and columns must both be nonempty".into());
     }
-    if columns.len() > COLS || data.len() >= ROWS {
+    if columns.len() > COLS - left || data.len() >= ROWS - top {
         return Err("table exceeds worksheet bounds".into());
     }
 
@@ -109,12 +119,34 @@ pub(super) fn write(
 
     let height = data.len() + 1 + usize::from(totals);
     let width = fields.len();
-    if height > ROWS {
+    if height > ROWS - top {
         return Err("table total exceeds worksheet bounds".into());
     }
     if width > (MAX_CELLS - budget.cells) / height {
         return Err(format!("workbook exceeds {MAX_CELLS} expanded cells"));
     }
+    let bottom = top + height;
+    let right = left + width;
+    // The writer checks table-to-table overlap. Check positional rows here
+    // before a table can overwrite their values, merges, or explicit blanks.
+    if !occupied.is_empty() {
+        for column in &occupied[left..right] {
+            let index = column.partition_point(|range| range.end <= top);
+            if column.get(index).is_some_and(|range| range.start < bottom) {
+                return Err(format!("table `{name}` overlaps a positional cell"));
+            }
+        }
+    }
+    // Resolve chart references by visiting each table cell once, even if
+    // the worksheet has many tables sharing the same chart.
+    if !sources.is_empty() {
+        for row in top..bottom {
+            for col in left..right {
+                sources.remove(&(row, col));
+            }
+        }
+    }
+
     // The table writer owns the header and optional totals row.
     budget.cells += width * (height - data.len());
     let mut free = vec![0; width];
@@ -130,8 +162,16 @@ pub(super) fn write(
             if let Some(fmt) = format {
                 props.insert("number-format".into(), Value::Str(fmt.clone()));
             }
-            write_cell(ws, index + 1, col, &Value::Dict(props), &mut free, budget, false)
-                .map_err(|e| format!("table record {}, key `{key}`: {e}", index + 1))?;
+            write_cell(
+                ws,
+                top + index + 1,
+                left + col,
+                &Value::Dict(props),
+                &mut free[col..],
+                budget,
+                false,
+            )
+            .map_err(|e| format!("table record {}, key `{key}`: {e}", index + 1))?;
         }
     }
     let table = Table::new()
@@ -139,8 +179,13 @@ pub(super) fn write(
         .set_columns(&definitions)
         .set_total_row(totals)
         .set_autofilter(true);
-    ws.add_table(0, 0, (height - 1) as u32, (width - 1) as u16, &table)
-        .map_err(error)?;
-    sources.retain(|&(row, col)| row >= height || col >= width);
+    ws.add_table(
+        top as u32,
+        left as u16,
+        (bottom - 1) as u32,
+        (right - 1) as u16,
+        &table,
+    )
+    .map_err(error)?;
     Ok(())
 }

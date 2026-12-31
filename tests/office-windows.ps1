@@ -7,7 +7,7 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded') {
+    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review') {
         $path = Join-Path $Directory "$name.docx"
         $doc = $word.Documents.Open($path, $false, $true, $false)
         try {
@@ -28,6 +28,17 @@ try {
                 $doc.TablesOfContents.Item(1).Update()
                 if ($doc.TablesOfContents.Item(1).Range.Paragraphs.Count -lt 2) {
                     throw 'Table of contents update failed'
+                }
+            }
+            if ($name -eq 'review') {
+                $heading = $doc.Paragraphs.Item(1).Range
+                $body = $doc.Paragraphs.Item(2).Format
+                $label = $heading.ListFormat.ListString
+                if ($label -ne ([string][char]0x4e00 + [char]0x3001) -or
+                    $heading.Characters.Item(1).Font.Size -ne 16 -or
+                    $heading.Characters.Item(1).Font.Spacing -ne 0.5 -or
+                    $body.FirstLineIndent -ne 24 -or $body.SpaceAfter -ne 8) {
+                    throw "Unexpected report formatting, label $label"
                 }
             }
             if ($name -eq 'branded') {
@@ -161,5 +172,16 @@ try {
         $score.Value2 = 101.0
         if ($score.Validation.Value) { throw 'Out-of-range value passed validation' }
         [ordered]@{file='rules';list=$true;integer=$true;rangeChecked=$true} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'ledger.xlsx'),0,$true)
+    try {
+        $sheet = $book.Worksheets.Item(1)
+        $page = $sheet.PageSetup
+        $excel.CalculateFull()
+        if ($sheet.ListObjects.Count -ne 2 -or $sheet.Range('B6').Value2 -ne 270 -or
+            $sheet.Range('E6').Value2 -ne 152 -or $page.Orientation -ne 2 -or
+            $page.PrintArea -ne '$A$1:$E$6' -or $page.PrintTitleRows -ne '$1:$3' -or
+            $page.FitToPagesWide -ne 1) { throw 'Table layout or print settings failed' }
+        [ordered]@{file='ledger';tables=2;area=$page.PrintArea;repeat=$page.PrintTitleRows} | ConvertTo-Json -Compress
     } finally { $book.Close($false) }
 } finally { $excel.Quit() }

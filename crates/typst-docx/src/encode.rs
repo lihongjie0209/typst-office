@@ -412,7 +412,7 @@ impl Body {
                         self.doc.end_element();
                     }
                 }
-                Node::Paragraph { heading, body, style } => {
+                Node::Paragraph { heading, body, style, layout } => {
                     self.finish_paragraph();
                     if let (Some(level), Some(Node::HeadingNumber { dest, .. })) =
                         (heading, body.first())
@@ -425,7 +425,13 @@ impl Body {
                         self.emit(&body[1..], depth, number, link);
                         self.bookmark_end(id);
                     } else {
-                        self.styled_paragraph(*heading, depth, number, *style);
+                        self.styled_paragraph(
+                            *heading,
+                            depth,
+                            number,
+                            *style,
+                            layout.unwrap_or_default(),
+                        );
                         self.emit(body, depth, number, link);
                     }
                     self.finish_paragraph();
@@ -586,7 +592,13 @@ impl Body {
         depth: usize,
         number: &mut Option<usize>,
     ) {
-        self.styled_paragraph(heading, depth, number, None);
+        self.styled_paragraph(
+            heading,
+            depth,
+            number,
+            None,
+            crate::paragraph::ParagraphLayout::default(),
+        );
     }
 
     fn styled_paragraph(
@@ -595,6 +607,7 @@ impl Body {
         depth: usize,
         number: &mut Option<usize>,
         style: Option<usize>,
+        layout: crate::paragraph::ParagraphLayout,
     ) {
         if self.paragraph {
             return;
@@ -615,18 +628,21 @@ impl Body {
                 if self.notes.writing { "FootnoteText" } else { "Normal" },
             );
         }
+        let numbered = number.is_some();
         if let Some(id) = number.take() {
             w.start_element("w:numPr");
             val(w, "w:ilvl", depth.saturating_sub(1).min(8));
             val(w, "w:numId", id);
             w.end_element();
-        } else if depth > 0 {
+        }
+        layout.write(w, depth > 0 || numbered);
+        if !numbered && depth > 0 {
             // Continuation paragraphs line up with the first item's text.
             w.start_element("w:ind");
             w.write_attribute("w:left", &(depth.min(9) * 720));
             w.end_element();
         }
-        if let Some(alignment) = self.cell_alignment {
+        if let Some(alignment) = self.cell_alignment.or(layout.alignment) {
             val(w, "w:jc", alignment);
         }
         w.end_element();
@@ -650,9 +666,11 @@ fn run(w: &mut XmlWriter, text: &str, style: &RunStyle, link: bool) {
     if let Some(font) = style.font.as_deref().or(style.code.then_some("Consolas")) {
         let font = escape(font);
         w.start_element("w:rFonts");
-        for name in ["w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"] {
+        for name in ["w:ascii", "w:hAnsi", "w:cs"] {
             w.write_attribute(name, &font);
         }
+        let east = style.east_asian_font.as_deref().map(escape);
+        w.write_attribute("w:eastAsia", east.as_ref().unwrap_or(&font));
         w.end_element();
     }
     if style.bold {
@@ -668,6 +686,9 @@ fn run(w: &mut XmlWriter, text: &str, style: &RunStyle, link: bool) {
     }
     if let Some(color) = style.color.as_deref().or(link.then_some("0563C1")) {
         val(w, "w:color", color);
+    }
+    if let Some(tracking) = style.tracking_twips {
+        val(w, "w:spacing", tracking);
     }
     if let Some(size) = style.size_pt {
         // Word stores font sizes in half points.

@@ -88,9 +88,12 @@ See `tests/xlsx/charts.typ` for a complete example.
 ))
 ```
 
-A sheet can contain one native table at A1. Supply records with all selected
-keys. Columns follow declaration order. The table owns its rows and filter,
-so omit positional rows and sheet-level auto-filter. Names must be unique
+Use `table:` alone for one table, or `tables: (first, second)` to place
+tables alongside positional rows. Each `excel.table` takes an optional
+`at:` address for the top left header cell (default A1). Reserve space for
+headers and totals. Explicit blanks and merged cells occupy space too.
+Supply records with all selected keys. Columns follow declaration order.
+Each table owns its filter, so omit sheet-level auto-filter. Names must be unique
 across the workbook. Totals support sum, average, count, count-numbers,
 min, max, std-dev and var. Excel recalculates totals on open. Charts reference
 explicit cell ranges. Column, bar and line charts support up to 255 named
@@ -111,3 +114,21 @@ Attach arrays to `excel.sheet`, as in `tests/xlsx/rules.typ`.
   `hidden-columns` use one-based indices. Cells and formulas also accept
   `font-name`, numeric `font-size` in points, `border-color`, and `border`
   as a style string or a dictionary such as `(top: "thin", bottom: "double")`.
+
+
+## Print layout
+
+Pass a print configuration to `excel.sheet`. See `tests/office-code/ledger.typ`
+for a complete example with a merged title and two tables.
+
+```typ
+#let setup = excel.print(
+  paper: "a4", orientation: "landscape", area: "A1:G200",
+  repeat-rows: "1:3", repeat-columns: "A:B", fit-width: 1, fit-height: 0,
+)
+```
+
+Use `print: setup` on each relevant sheet. The print area is sheet-local.
+Paper options are a3, a4, a5, letter, legal and tabloid. Choose portrait or
+landscape. A zero page count allows as many pages as needed. For fixed
+scaling, replace both fit settings with `scale:` from 10 to 400 percent.

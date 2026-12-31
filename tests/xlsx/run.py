@@ -20,6 +20,11 @@ SALES = HERE / "sales.typ"
 X = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 SIMPLE = '#excel.workbook(excel.sheet("Test", excel.row("a", 2)))'
+TABLE_FUNCTION = """#let report(name, anchor) = excel.table(
+  name: name, at: anchor, data: ((region: "West", amount: 12),),
+  columns: ((key: "region"), (key: "amount", title: "Revenue", total: "sum")),
+)
+"""
 
 
 def cli(*args, source=None, error=None, cwd=None):
@@ -294,6 +299,92 @@ class XlsxTests(unittest.TestCase):
         formats["2"] = "0.00"  # Built-in Excel number format.
         for ref in ["B2", "B3"]:
             self.assertEqual(formats[book.style(cells[ref]).get("numFmtId")], "0.00")
+
+    def test_multiple_positioned_tables(self):
+        src = TABLE_FUNCTION + """#excel.workbook(
+  excel.sheet("Report", excel.row("Totals"), tables: (
+    report("EastSales", "B3"), report("WestSales", "D3"),
+  )),
+  excel.sheet("Details", table: report("NorthSales", "F7")),
+)"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        tables = {}
+        for index, sheet in enumerate(book.sheets.values(), start=1):
+            for link in sheet.iter(X + "tablePart"):
+                path = book.related(f"xl/worksheets/sheet{index}.xml", link, "table")
+                table = book.parts[path]
+                tables[table.get("displayName")] = (
+                    table.get("ref"), table.find(X + "autoFilter").get("ref"))
+        self.assertEqual(tables, {
+            "EastSales": ("B3:C5", "B3:C4"),
+            "WestSales": ("D3:E5", "D3:E4"),
+            "NorthSales": ("F7:G9", "F7:G8"),
+        })
+        self.assertEqual(book.string(book.cells("Report")["A1"]), "Totals")
+        for sheet, col, row in [("Report", "C", 3), ("Report", "E", 3), ("Details", "G", 7)]:
+            cells = book.cells(sheet)
+            self.assertEqual(book.string(cells[f"{col}{row}"]), "Revenue")
+            self.assertEqual(float(cells[f"{col}{row+1}"].findtext(X + "v")), 12)
+            self.assertEqual(cells[f"{col}{row+2}"].findtext(X + "f"), "SUBTOTAL(109,[Revenue])")
+
+    def test_table_bounds_conflicts_and_overlaps(self):
+        for args, error in [
+            ('tables: (report("EastSales", "B3"), report("WestSales", "C5"))', "overlap"),
+            ('tables: (report("EastSales", "B3"), report("eastsales", "F3"))', "duplicate"),
+            ('excel.row(excel.cell("Title", colspan: 2, rowspan: 2)), '
+             'tables: (report("EastSales", "B2"),)', "overlap"),
+            ('table: report("EastSales", "XFD1")', "bounds"),
+            ('table: report("EastSales", "A1048575")', "bounds"),
+            ('table: report("EastSales", "A0")', "invalid table cell reference"),
+            ('auto-filter: true, tables: (report("EastSales", "B3"),)', "auto-filter"),
+            ('table: report("EastSales", "B3"), tables: (report("WestSales", "D3"),)',
+             "cannot combine"),
+        ]:
+            with self.subTest(args=args):
+                self.reject(TABLE_FUNCTION + f'#excel.workbook(excel.sheet("T", {args}))', error)
+
+    def test_sheet_local_print_settings(self):
+        src = """#excel.workbook(
+  excel.sheet("Intro", excel.row(1), print: excel.print(scale: 80, repeat-columns: "A:B")),
+  excel.sheet("Q1's sales", excel.row("Total", 12), print: excel.print(
+    paper: "a4", orientation: "landscape", area: "A1:G20", repeat-rows: "1:2",
+    fit-width: 1, fit-height: 0,
+  )),
+)"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        self.assertEqual(book.sheets["Intro"].find(X + "pageSetup").get("scale"), "80")
+        sheet = book.sheets["Q1's sales"]
+        self.assertEqual(sheet.find(f"{X}sheetPr/{X}pageSetUpPr").get("fitToPage"), "1")
+        setup = sheet.find(X + "pageSetup")
+        self.assertEqual(setup.get("paperSize"), "9")
+        self.assertEqual(setup.get("orientation"), "landscape")
+        self.assertEqual(setup.get("fitToWidth", "1"), "1")
+        self.assertEqual(setup.get("fitToHeight"), "0")
+        names = {(n.get("localSheetId"), n.get("name")): n.text
+                 for n in book.book.iter(X + "definedName")}
+        self.assertEqual(names, {
+            ("0", "_xlnm.Print_Titles"): "Intro!$A:$B",
+            ("1", "_xlnm.Print_Area"): "'Q1''s sales'!$A$1:$G$20",
+            ("1", "_xlnm.Print_Titles"): "'Q1''s sales'!$1:$2",
+        })
+
+    def test_invalid_print_settings(self):
+        for args, error in [
+            ('area: "D3:A1"', "print area"),
+            ('area: "A1:XFE10"', "print area"),
+            ('repeat-rows: "0:2"', "repeat-rows"),
+            ('repeat-rows: "2:1"', "repeat-rows"),
+            ('repeat-columns: "A:XFE"', "repeat-columns"),
+            ('orientation: "sideways"', "orientation"),
+            ('paper: "unknown"', "paper"),
+            ('fit-width: 65536', "fit-width"),
+            ('scale: 9', "scale"),
+            ('scale: 401', "scale"),
+            ('scale: 100, fit-height: 1', "cannot combine"),
+        ]:
+            with self.subTest(args=args):
+                self.reject(f'#excel.workbook(excel.sheet("T", excel.row(1), '
+                            f'print: excel.print({args})))', error)
 
     def test_table_charts(self):
         book = self.enterprise
