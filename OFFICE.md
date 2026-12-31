@@ -10,15 +10,24 @@ Windows use `./typst.exe`. Office and .NET are optional for compilation.
 ./typst compile --office-strict office.typ report.docx
 ./typst compile --office-strict sales.typ sales-report.xlsx
 ./typst compile --office-strict charts.typ dashboard.xlsx
+./typst compile --office-strict branded.typ summary.docx
+./typst compile --office-strict enterprise.typ comparison.xlsx
+./typst compile --office-strict rules.typ scorecard.xlsx
 ```
 
 - Word supports headings, footnotes, tables, links, a table of contents,
-  page fields and common editable equations. Word paginates the file.
+  live decimal heading numbering, REF and PAGEREF fields, and common editable
+  equations. See fields.typ. Update fields in Word after reordering sections.
+  Use `--docx-template company.docx` or a source-level `#docx.template` directive
+  to import styles. See branded.typ and reference.docx for a named style example.
+  Template content, numbering and themes are excluded. Word paginates the file.
   Complex graphics and equations may become images. Dynamic running content
   and advanced layouts can lose information. Word page dimensions and
   margins must fit within 22 inches.
 - Excel requires one `excel.workbook` per file. See `sales.typ` for formulas
-  and `charts.typ` for four native single-series chart types. The local A1
+  and `charts.typ` for four native chart types. The enterprise example
+  combines a named Excel table, a subtotal and a multi-series chart.
+  The rules example illustrates validation, conditional colors and hidden rows. The local A1
   formula subset excludes external references and named ranges. Use ordinary
   values for imported data. Excel evaluates formulas.
 - Strict mode fails on compiler warnings before file replacement. Check the

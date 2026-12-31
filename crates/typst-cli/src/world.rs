@@ -24,6 +24,8 @@ use crate::args::{Feature, Input, ProcessArgs, WorldArgs};
 pub struct SystemWorld {
     /// The working directory.
     workdir: Option<PathBuf>,
+    /// Additional input read by the Word exporter, tracked by watch and --deps.
+    pub docx_template: Option<PathBuf>,
     /// Typst's standard library.
     library: LazyHash<Library>,
     /// Metadata about discovered fonts and lazily loaded fonts.
@@ -85,6 +87,7 @@ impl SystemWorld {
 
         Ok(Self {
             workdir: std::env::current_dir().ok(),
+            docx_template: None,
             library: LazyHash::new(library),
             fonts: LazyLock::new(Box::new(|| {
                 crate::fonts::discover_fonts(&world_args.font)
@@ -108,6 +111,7 @@ impl SystemWorld {
     pub fn dependencies(&mut self) -> impl Iterator<Item = PathBuf> + '_ {
         let (loader, deps) = self.files.dependencies();
         deps.filter_map(|id| loader.resolve(id).ok())
+            .chain(self.docx_template.iter().cloned())
     }
 
     /// Reset the compilation state in preparation of a new compilation.

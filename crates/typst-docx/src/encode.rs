@@ -1,5 +1,6 @@
 //! Serialize semantic document nodes into a `WordprocessingML` package.
 
+pub(crate) mod headings;
 mod notes;
 pub(crate) mod running;
 
@@ -22,9 +23,14 @@ const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 
-pub(crate) fn encode(nodes: &[Node]) -> SourceResult<Vec<u8>> {
+pub(crate) fn encode(
+    document: &crate::DocxDocument,
+    template: Option<&[u8]>,
+) -> SourceResult<Vec<u8>> {
+    let nodes = &document.nodes;
     let (notes, entries) = notes::Notes::collect(nodes)?;
-    package(nodes, notes, &entries)
+    let (styles, style_ids) = document.styles.resolve(template, styles())?;
+    package(nodes, notes, &entries, styles, style_ids)
         .map_err(|err| format!("failed to write DOCX package ({err})"))
         .at(Span::detached())
 }
@@ -33,6 +39,8 @@ fn package(
     nodes: &[Node],
     notes: notes::Notes,
     entries: &[&[Node]],
+    styles: String,
+    style_ids: Vec<String>,
 ) -> ZipResult<Vec<u8>> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let mut part = |name: &str, content: String| -> ZipResult<()> {
@@ -49,7 +57,7 @@ fn package(
     relationship(&mut root, "document", "officeDocument", "word/document.xml");
     part("[Content_Types].xml", content_types(nodes, !entries.is_empty()))?;
     part("_rels/.rels", root.end_document())?;
-    part("word/styles.xml", styles())?;
+    part("word/styles.xml", styles)?;
     // Word assumes a legacy layout engine when this setting is absent.
     let mut settings = xml("w:settings", WORD);
     settings.start_element("w:compat");
@@ -65,6 +73,8 @@ fn package(
         doc: xml("w:document", WORD),
         rels: xml("Relationships", PACKAGE),
         lists: vec![],
+        style_ids,
+        headings: headings::Headings::collect(nodes),
         bookmarks: HashMap::new(),
         links: 0,
         images: vec![],
@@ -101,7 +111,7 @@ fn package(
     }
     part("word/document.xml", body.doc.end_document())?;
     part("word/_rels/document.xml.rels", body.rels.end_document())?;
-    part("word/numbering.xml", numbering(&body.lists))?;
+    part("word/numbering.xml", numbering(&body.lists, &body.headings))?;
     for (i, image) in body.images.iter().enumerate() {
         zip.start_file(
             format!("word/media/image{}.{}", i + 1, image.extension),
@@ -240,7 +250,7 @@ fn styles() -> String {
 
 /// Each list gets its own numbering instance so that consecutive lists restart.
 /// Instances share the two nine-level abstract definitions.
-fn numbering(lists: &[bool]) -> String {
+fn numbering(lists: &[bool], headings: &headings::Headings) -> String {
     let mut w = xml("w:numbering", WORD);
     for ordered in [false, true] {
         w.start_element("w:abstractNum");
@@ -267,9 +277,10 @@ fn numbering(lists: &[bool]) -> String {
         }
         w.end_element();
     }
+    headings.write(&mut w);
     for (i, &ordered) in lists.iter().enumerate() {
         w.start_element("w:num");
-        w.write_attribute("w:numId", &(i + 1));
+        w.write_attribute("w:numId", &(i + 2));
         val(&mut w, "w:abstractNumId", u8::from(ordered));
         w.end_element();
     }
@@ -315,6 +326,8 @@ struct Body {
     doc: XmlWriter,
     rels: XmlWriter,
     lists: Vec<bool>,
+    style_ids: Vec<String>,
+    headings: headings::Headings,
     bookmarks: HashMap<Location, usize>,
     links: usize,
     images: Vec<crate::image::Image>,
@@ -356,17 +369,12 @@ impl Body {
                 Node::Tag(tag) => {
                     if let Tag::Start(_, flags) = tag
                         && flags.introspectable
+                        && !self.headings.contains(tag.location())
                     {
                         // A point bookmark works for both inline and block
                         // targets and cannot cross paragraph or cell boundaries.
-                        let id = self.bookmark(tag.location());
-                        self.doc.start_element("w:bookmarkStart");
-                        self.doc.write_attribute("w:id", &id);
-                        self.doc.write_attribute("w:name", &anchor(id));
-                        self.doc.end_element();
-                        self.doc.start_element("w:bookmarkEnd");
-                        self.doc.write_attribute("w:id", &id);
-                        self.doc.end_element();
+                        let id = self.bookmark_start(tag.location());
+                        self.bookmark_end(id);
                     }
                 }
                 Node::Outline { depth, entries } => self.outline(*depth, entries),
@@ -404,10 +412,22 @@ impl Body {
                         self.doc.end_element();
                     }
                 }
-                Node::Paragraph { heading, body } => {
+                Node::Paragraph { heading, body, style } => {
                     self.finish_paragraph();
-                    self.paragraph(*heading, depth, number);
-                    self.emit(body, depth, number, link);
+                    if let (Some(level), Some(Node::HeadingNumber { dest, .. })) =
+                        (heading, body.first())
+                        && self.headings.contains(*dest)
+                    {
+                        // Word's REF switch reads numbering from the bookmarked
+                        // paragraph, so the bookmark must live inside it.
+                        self.paragraph(*heading, *level, &mut Some(headings::NUM_ID));
+                        let id = self.bookmark_start(*dest);
+                        self.emit(&body[1..], depth, number, link);
+                        self.bookmark_end(id);
+                    } else {
+                        self.styled_paragraph(*heading, depth, number, *style);
+                        self.emit(body, depth, number, link);
+                    }
                     self.finish_paragraph();
                 }
                 Node::Table { columns, rows, headers } => {
@@ -423,7 +443,7 @@ impl Body {
                     }
                     self.finish_paragraph();
                     self.lists.push(*ordered);
-                    let id = self.lists.len();
+                    let id = self.lists.len() + 1;
                     for item in items {
                         let mut first = Some(id);
                         self.emit(item, depth + 1, &mut first, link);
@@ -443,7 +463,17 @@ impl Body {
                     let id = self.bookmark(*dest);
                     self.emit(body, depth, number, Some(Hyperlink::Internal(id)));
                 }
-                Node::Text(text, style) => {
+                Node::HeadingNumber { text, .. } => {
+                    self.paragraph(None, depth, number);
+                    run(&mut self.doc, &format!("{text} "), &RunStyle::default(), false);
+                }
+                Node::Reference { dest, page, text, style }
+                    if *page || self.headings.contains(*dest) =>
+                {
+                    self.paragraph(None, depth, number);
+                    self.reference(*dest, *page, text, style);
+                }
+                Node::Reference { text, style, .. } | Node::Text(text, style) => {
                     self.paragraph(None, depth, number);
                     if let Some(link) = link {
                         link.start(&mut self.doc);
@@ -556,6 +586,16 @@ impl Body {
         depth: usize,
         number: &mut Option<usize>,
     ) {
+        self.styled_paragraph(heading, depth, number, None);
+    }
+
+    fn styled_paragraph(
+        &mut self,
+        heading: Option<usize>,
+        depth: usize,
+        number: &mut Option<usize>,
+        style: Option<usize>,
+    ) {
         if self.paragraph {
             return;
         }
@@ -564,7 +604,9 @@ impl Body {
         let w = &mut self.doc;
         w.start_element("w:p");
         w.start_element("w:pPr");
-        if let Some(level) = heading {
+        if let Some(index) = style {
+            val(w, "w:pStyle", escape(&self.style_ids[index]));
+        } else if let Some(level) = heading {
             val(w, "w:pStyle", format_args!("Heading{}", level.clamp(1, 9)));
         } else {
             val(

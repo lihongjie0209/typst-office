@@ -13,6 +13,7 @@
 extern crate self as typst_library;
 
 pub mod diag;
+pub mod docx;
 pub mod engine;
 pub mod excel;
 pub mod format;
@@ -381,6 +382,7 @@ fn global(formats: &[Format], math: Module, inputs: Dict) -> Module {
     self::introspection::define(&mut global);
     self::loading::define(&mut global);
     self::symbols::define(&mut global);
+    global.define("docx", self::docx::module());
     global.define("excel", self::excel::module());
     global.define("format", self::format::module(formats));
     global.define("math", math);

@@ -372,6 +372,10 @@ pub struct CompileArgs {
     #[arg(long)]
     pub office_strict: bool,
 
+    /// Import paragraph and character styles from a DOCX file.
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    pub docx_template: Option<PathBuf>,
+
     /// World arguments.
     #[clap(flatten)]
     pub world: WorldArgs,

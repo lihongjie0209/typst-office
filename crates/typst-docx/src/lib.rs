@@ -9,13 +9,14 @@ mod math;
 mod model;
 mod page;
 mod table;
+mod template;
 
 use typst_library::diag::SourceResult;
 use typst_library::engine::Engine;
 use typst_library::foundations::{Content, NativeRuleMap, Output, StyleChain, Target};
 use typst_library::introspection::Introspector;
 use typst_library::layout::{AlignElem, BlockElem};
-use typst_library::model::{EmphElem, QuoteElem, RefElem, StrongElem, TableCell};
+use typst_library::model::{EmphElem, QuoteElem, StrongElem, TableCell};
 use typst_library::text::{ItalicToggle, RawLine, SpaceElem, TextElem, WeightDelta};
 
 use self::introspect::DocxIntrospector;
@@ -25,6 +26,7 @@ use self::model::{Cell, Node, RunStyle};
 pub struct DocxDocument {
     nodes: Vec<Node>,
     introspector: DocxIntrospector,
+    styles: template::Requests,
 }
 
 impl Output for DocxDocument {
@@ -37,9 +39,10 @@ impl Output for DocxDocument {
         content: &Content,
         styles: StyleChain,
     ) -> SourceResult<Self> {
-        let nodes = convert::convert(engine, content, styles)?;
+        let mut requests = template::Requests::default();
+        let nodes = convert::convert(engine, content, styles, &mut requests)?;
         let introspector = DocxIntrospector::new(&nodes);
-        Ok(Self { nodes, introspector })
+        Ok(Self { nodes, introspector, styles: requests })
     }
 
     fn introspector(&self) -> &dyn Introspector {
@@ -49,7 +52,16 @@ impl Output for DocxDocument {
 
 /// Write a compiled document as an Office Open XML package.
 pub fn docx(document: &DocxDocument) -> SourceResult<Vec<u8>> {
-    encode::encode(&document.nodes)
+    encode::encode(document, None)
+}
+
+/// Export a document using styles imported from an existing DOCX package.
+/// The template's body, media and relationships are excluded.
+pub fn docx_with_template(
+    document: &DocxDocument,
+    template: &[u8],
+) -> SourceResult<Vec<u8>> {
+    encode::encode(document, Some(template))
 }
 
 /// Register transformations that preserve the semantic structure of the document.
@@ -67,7 +79,6 @@ pub fn register(rules: &mut NativeRuleMap) {
     rules.register::<AlignElem>(Docx, |elem, _, styles| {
         Ok(elem.body.clone().aligned(elem.alignment.get(styles)))
     });
-    rules.register::<RefElem>(Docx, |elem, engine, styles| elem.realize(engine, styles));
     rules.register::<TableCell>(Docx, |elem, _, _| Ok(elem.body.clone()));
     rules.register::<RawLine>(Docx, |elem, _, _| Ok(elem.body.clone()));
     rules.register::<QuoteElem>(Docx, |elem, _, styles| {

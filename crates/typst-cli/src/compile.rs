@@ -64,6 +64,8 @@ pub struct CompileConfig {
     pub output_format: OutputFormat,
     /// Reject Office files with compilation warnings.
     pub office_strict: bool,
+    /// Optional source of Word styles.
+    pub docx_template: Option<std::path::PathBuf>,
     /// Whether to make the serialized document pretty.
     pub pretty: Option<bool>,
     /// Which pages to export.
@@ -264,6 +266,22 @@ impl CompileConfig {
             );
         }
 
+        if let Some(template) = &args.docx_template {
+            if !matches!(output_format, OutputFormat::Docx) {
+                bail!("--docx-template requires DOCX output");
+            }
+            for target in std::iter::once(&output).chain(&deps) {
+                if let Output::Path(path) = target
+                    && (path == template
+                        || template
+                            .canonicalize()
+                            .is_ok_and(|p| path.canonicalize().ok() == Some(p)))
+                {
+                    bail!("cannot overwrite the DOCX template");
+                }
+            }
+        }
+
         match (&output, &deps, watch) {
             (Output::Stdout, _, Some(_)) => {
                 bail!("cannot write document to stdout in watch mode");
@@ -284,6 +302,7 @@ impl CompileConfig {
             output,
             output_format,
             office_strict: args.office_strict,
+            docx_template: args.docx_template.clone(),
             pretty: args.pretty,
             pages,
             pdf_standards,
@@ -322,6 +341,8 @@ pub fn compile_once(
         Status::Compiling.print(config).unwrap();
     }
 
+    world.docx_template =
+        config.docx_template.as_ref().map(|path| world.workdir().join(path));
     let Warned { output, mut warnings } = compile_and_export(world, config);
 
     // Add static warnings (for deprecated CLI flags and such).
@@ -361,6 +382,11 @@ pub fn compile_once(
     }
 
     if let Some(dest) = &config.deps {
+        if matches!(config.output_format, OutputFormat::Docx | OutputFormat::Xlsx)
+            && overwrites_dependency(world, dest)
+        {
+            bail!("cannot overwrite an Office input with a dependency list");
+        }
         write_deps(world, dest, config.deps_format, output.as_deref().ok())
             .map_err(|err| eco_format!("failed to create dependency file ({err})"))?;
     }
@@ -387,7 +413,26 @@ fn compile_and_export(
             }
         }
         OutputFormat::Docx => {
-            export_office(config, "DOCX", typst::compile(world), typst_docx::docx)
+            export_office(config, "DOCX", typst::compile(world), |doc| {
+                if overwrites_dependency(world, &config.output) {
+                    bail!(
+                        Span::detached(),
+                        "cannot overwrite an input with a DOCX document"
+                    );
+                }
+                let Some(path) = &config.docx_template else {
+                    return typst_docx::docx(doc);
+                };
+                let bytes = read_docx_template(path)
+                    .map_err(|err| {
+                        eco_format!(
+                            "failed to read DOCX template {} ({err})",
+                            path.display()
+                        )
+                    })
+                    .at(Span::detached())?;
+                typst_docx::docx_with_template(doc, &bytes)
+            })
         }
         OutputFormat::Xlsx => {
             export_office(config, "XLSX", typst::compile(world), typst_xlsx::xlsx)
@@ -402,7 +447,7 @@ fn export_office<T>(
     config: &CompileConfig,
     format: &str,
     mut result: Warned<SourceResult<T>>,
-    encode: fn(&T) -> SourceResult<Vec<u8>>,
+    encode: impl FnOnce(&T) -> SourceResult<Vec<u8>>,
 ) -> Warned<SourceResult<Vec<Output>>> {
     if config.office_strict && result.output.is_ok() && !result.warnings.is_empty() {
         for warning in result.warnings.make_mut() {
@@ -417,6 +462,31 @@ fn export_office<T>(
             .at(Span::detached())?;
         Ok(vec![config.output.clone()])
     })
+}
+
+/// A source-level template is tracked by Typst's file loader. Check after
+/// compilation so a relative path cannot silently replace the template.
+fn overwrites_dependency(world: &mut SystemWorld, output: &Output) -> bool {
+    let Output::Path(path) = output else { return false };
+    let Ok(canonical) = path.canonicalize() else { return false };
+    world
+        .dependencies()
+        .any(|dep| dep == canonical || dep.canonicalize().is_ok_and(|p| p == canonical))
+}
+
+fn read_docx_template(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    if !path.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut buffer = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut buffer)?;
+    if buffer.len() as u64 > LIMIT {
+        return Err(Error::new(ErrorKind::InvalidData, "template exceeds 64 MiB"));
+    }
+    Ok(buffer)
 }
 
 fn write_office(output: &Output, buffer: &[u8]) -> std::io::Result<()> {

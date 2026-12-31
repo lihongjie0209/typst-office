@@ -42,6 +42,8 @@ impl DocxIntrospector {
                     | Node::Image(_)
                     | Node::Equation(_)
                     | Node::Text(..)
+                    | Node::HeadingNumber { .. }
+                    | Node::Reference { .. }
                     | Node::NoteRef { .. }
                     | Node::Linebreak
                     | Node::Pagebreak => {}

@@ -21,6 +21,7 @@ typst-render = { workspace = true }
 ecow = { workspace = true }
 zip = { workspace = true }
 xmlwriter = { workspace = true }
+roxmltree = { workspace = true }
 
 [lints]
 workspace = true

@@ -2,24 +2,28 @@
 
 use comemo::Track;
 use typst_library::diag::{At, SourceResult, bail, warning};
+use typst_library::docx::{StyleElem, TemplateElem};
 use typst_library::engine::Engine;
 use typst_library::format::DocumentFormatOptions;
-use typst_library::foundations::{Content, Context, NativeElement, StyleChain};
-use typst_library::introspection::{Counter, Locator, SplitLocator, TagElem};
+use typst_library::foundations::{Content, Context, NativeElement, Smart, StyleChain};
+use typst_library::introspection::{
+    Counter, Locator, QueryLabelIntrospection, SplitLocator, TagElem,
+};
 use typst_library::layout::resolve::{CellGrid, Entry};
 use typst_library::layout::{
-    BlockBody, BlockElem, BoxElem, HElem, OuterVAlignment, PagebreakElem,
+    BlockBody, BlockElem, BoxElem, HElem, OuterVAlignment, PageElem, PagebreakElem,
 };
+use typst_library::loading::Load;
 use typst_library::math::EquationElem;
 use typst_library::model::{
     Destination, DirectLinkElem, DocumentInfo, EnumElem, FigureCaption, FigureElem,
-    FootnoteBody, FootnoteElem, HeadingElem, LinkElem, ListElem, OutlineElem, ParElem,
-    TableElem, TitleElem,
+    FootnoteBody, FootnoteElem, HeadingElem, LinkElem, ListElem, Numbering, OutlineElem,
+    ParElem, RefElem, RefForm, TableElem, TitleElem,
 };
 use typst_library::routines::{Arenas, FragmentKind, RealizationKind};
 use typst_library::text::{
-    self, FontStyle, FontWeight, LinebreakElem, RawElem, SmartQuoteElem, SmartQuoter,
-    SmartQuotes, SpaceElem, StrikeElem, TextElem, UnderlineElem,
+    self, FontStyle, FontWeight, LinebreakElem, LocalName, RawElem, SmartQuoteElem,
+    SmartQuoter, SmartQuotes, SpaceElem, StrikeElem, TextElem, UnderlineElem,
 };
 use typst_library::visualize::{ImageElem, Paint};
 use typst_syntax::Spanned;
@@ -31,6 +35,7 @@ pub(crate) fn convert(
     engine: &mut Engine,
     content: &Content,
     styles: StyleChain,
+    requests: &mut crate::template::Requests,
 ) -> SourceResult<Vec<Node>> {
     let styles = styles.to_map().outside();
     let styles = StyleChain::new(&styles);
@@ -45,6 +50,7 @@ pub(crate) fn convert(
         quoter: SmartQuoter::new(),
         previous: None,
         in_note: false,
+        requests,
     };
     converter.realize(
         content,
@@ -70,6 +76,7 @@ struct Converter<'a, 'b> {
     quoter: SmartQuoter,
     previous: Option<char>,
     in_note: bool,
+    requests: &'a mut crate::template::Requests,
 }
 
 impl Converter<'_, '_> {
@@ -95,6 +102,15 @@ impl Converter<'_, '_> {
         let mut out = vec![];
         let mut sections = crate::encode::running::Sections::default();
         let result = children.into_iter().try_for_each(|(child, styles)| {
+            if let Some(template) = child.to_packed::<TemplateElem>() {
+                if !root || self.requests.source.is_some() {
+                    bail!(child.span(), "use docx.template once at the document root");
+                }
+                let file = Spanned::new(&template.source, child.span())
+                    .load(self.engine.world)?;
+                self.requests.source = Some(Spanned::new(file.data, child.span()));
+                return Ok(());
+            }
             if root
                 && !child.is::<TagElem>()
                 && !child.is::<PagebreakElem>()
@@ -149,7 +165,7 @@ impl Converter<'_, '_> {
             styles,
             Format { heading: heading.is_some(), ..format },
         )?;
-        Ok(Node::Paragraph { heading, body })
+        Ok(Node::Paragraph { heading, body, style: None })
     }
 
     /// Convert the resolved table grid so explicit cell positions, gutters and
@@ -216,10 +232,35 @@ impl Converter<'_, '_> {
         let span = child.span();
         if let Some(elem) = child.to_packed::<TagElem>() {
             out.push(Node::Tag(elem.tag.clone()));
+        } else if let Some(elem) = child.to_packed::<StyleElem>() {
+            let id = self.requests.names.len();
+            self.requests.names.push(Spanned::new(elem.id.clone(), span));
+            let mut kind = FragmentKind::Block;
+            let mut nodes = self.realize(
+                &elem.body,
+                styles,
+                RealizationKind::Fragment { kind: &mut kind },
+                format,
+            )?;
+            if matches!(kind, FragmentKind::Inline) {
+                out.push(Node::Paragraph { heading: None, style: Some(id), body: nodes });
+                return Ok(());
+            }
+            for node in &mut nodes {
+                match node {
+                    Node::Paragraph { heading: None, style, .. } if style.is_none() => {
+                        *style = Some(id);
+                    }
+                    Node::Tag(_) => {}
+                    _ => bail!(span, "docx.style expects plain paragraphs"),
+                }
+            }
+            out.extend(nodes);
         } else if let Some(elem) = child.to_packed::<ParElem>() {
             out.push(self.paragraph(&elem.body, styles, None, format)?);
         } else if let Some(elem) = child.to_packed::<HeadingElem>() {
             let mut body = elem.body.clone();
+            let mut marker = None;
             if let Some(numbering) = elem.numbering.get_ref(styles) {
                 let number = Counter::of(HeadingElem::ELEM).display_at(
                     self.engine,
@@ -228,15 +269,31 @@ impl Converter<'_, '_> {
                     numbering,
                     span,
                 );
-                body = self.engine.delay(number).spanned(span)
-                    + SpaceElem::shared().clone()
-                    + body;
+                let number = self.engine.delay(number).spanned(span);
+                if let Numbering::Pattern(pattern) = numbering
+                    && crate::encode::headings::supported(pattern)
+                    && elem.outlined.get(styles)
+                    && elem.resolve_level(styles).get() <= 9
+                {
+                    marker = Some(Node::HeadingNumber {
+                        dest: elem.location().unwrap(),
+                        pattern: pattern.clone(),
+                        text: number.plain_text().to_string(),
+                    });
+                } else {
+                    body = number + SpaceElem::shared().clone() + body;
+                }
             }
             // The Word TOC field uses built-in heading styles. Keep unlisted
             // headings (including the outline title) out on field refresh.
             let level =
                 elem.outlined.get(styles).then(|| elem.resolve_level(styles).get());
-            out.push(self.paragraph(&body, styles, level, format)?);
+            let mut paragraph = self.paragraph(&body, styles, level, format)?;
+            if let (Some(marker), Node::Paragraph { body, .. }) = (marker, &mut paragraph)
+            {
+                body.insert(0, marker);
+            }
+            out.push(paragraph);
         } else if let Some(elem) = child.to_packed::<OutlineElem>() {
             if let Some(title) = elem.realize_title(styles) {
                 out.extend(self.fragment(&title, styles, format)?);
@@ -327,7 +384,7 @@ impl Converter<'_, '_> {
                 body.extend(self.inline(&line.clone().pack(), styles, code)?);
             }
             if elem.block.get(styles) {
-                out.push(Node::Paragraph { heading: None, body });
+                out.push(Node::Paragraph { heading: None, style: None, body });
             } else {
                 out.extend(body);
             }
@@ -350,8 +407,67 @@ impl Converter<'_, '_> {
                 }
                 None => out.extend(body),
             }
+        } else if let Some(elem) = child.to_packed::<RefElem>() {
+            if elem.form.get(styles) == RefForm::Page {
+                let target =
+                    self.engine.introspect(QueryLabelIntrospection(elem.target, span));
+                if let Some(target) = self.engine.delay(target.at(span).map(Some)) {
+                    let dest = target.location().unwrap();
+                    let sup = elem.supplement.get_ref(styles);
+                    let supplement = match &sup.v {
+                        Smart::Auto => styles
+                            .get_cloned(PageElem::supplement)
+                            .unwrap_or_else(|| {
+                                Some(TextElem::packed(PageElem::local_name_in(styles)))
+                            })
+                            .unwrap_or_default(),
+                        Smart::Custom(None) => Content::empty(),
+                        Smart::Custom(Some(value)) => {
+                            value.resolve(self.engine, styles, [target], sup.span)?
+                        }
+                    };
+                    if !supplement.is_empty() {
+                        let mut body = self.inline(&supplement, styles, format)?;
+                        self.text(&mut body, "\u{a0}".into(), styles, format);
+                        out.push(Node::InternalLink { dest, body });
+                    }
+                    // Physical page numbers are only available after Word lays
+                    // out the document. Avoid caching a fabricated page number.
+                    out.push(Node::Reference {
+                        dest,
+                        page: true,
+                        text: "?".into(),
+                        style: RunStyle::default(),
+                    });
+                }
+            } else {
+                let content = elem.realize(self.engine, styles);
+                let content = self.engine.delay(content);
+                out.extend(self.inline(&content, styles, format)?);
+            }
         } else if let Some(elem) = child.to_packed::<DirectLinkElem>() {
-            let body = self.inline(&elem.body, styles, format)?;
+            let mut body = self.inline(&elem.body, styles, format)?;
+            // Keep the localized supplement clickable and outside the field.
+            // Only the numeric suffix is replaced when Word updates it.
+            if let Some(Node::Text(last, style)) = body.last_mut() {
+                let start = last.rfind('\u{a0}').map_or(0, |i| i + '\u{a0}'.len_utf8());
+                let suffix = &last[start..];
+                if !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                {
+                    let text = last.split_off(start);
+                    let style = style.clone();
+                    if last.is_empty() {
+                        body.pop();
+                    }
+                    body.push(Node::Reference {
+                        dest: elem.loc,
+                        page: false,
+                        text,
+                        style,
+                    });
+                }
+            }
             out.push(Node::InternalLink { dest: elem.loc, body });
         } else if let Some(elem) = child.to_packed::<ImageElem>()
             && let Some(image) = crate::image::image(elem, styles)
@@ -362,7 +478,11 @@ impl Converter<'_, '_> {
         {
             let equation = Node::Equation(elem.body.clone());
             if elem.block.get(styles) {
-                out.push(Node::Paragraph { heading: None, body: vec![equation] });
+                out.push(Node::Paragraph {
+                    heading: None,
+                    style: None,
+                    body: vec![equation],
+                });
             } else {
                 out.push(equation);
             }

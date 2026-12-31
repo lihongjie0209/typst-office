@@ -23,8 +23,11 @@ and a table of contents are supported. Update fields in Word after editing.
 Word limits page width, height and margins to 22 inches each. The exporter
 rejects out-of-range dimensions before writing a file. Word paginates the result. Automatic widths, line breaks and font substitution
 can change the layout. Page ranges and queries that depend on future Word
-page numbers are unavailable. Heading numbers and reference text are resolved
-during compilation. Dynamic running content and advanced typography have
+page numbers are unavailable. For consecutive decimal heading numbers such as `1.1`, Word manages
+up to nine levels. Custom numbering and incompatible counter changes retain
+the Typst text. Word refreshes supported heading references with REF and
+page references with PAGEREF. Readers that skip field updates may show a
+question mark for an unresolved page number. Dynamic running content and advanced typography have
 limited support. Some drawings, SVGs and equations become PNGs with a warning.
 Unsupported content can be simplified or omitted. Review each new template
 in the target application before deploying it.
@@ -35,3 +38,32 @@ when fixed pagination matters.
 
 Several regression cases and the styles, math and table-header fixtures come
 from typst-more (5f173f4). See `tests/docx/LICENSE.typst-more`.
+
+
+## Reuse Word styles
+
+Supply a DOCX file with `--docx-template company.docx` or declare it once in
+the source. The compiler tracks template changes through watch and --deps.
+A relative CLI path uses the working directory. A source path resolves from
+the declaring Typst file within the project or its package.
+
+```typ
+#docx.template("company.docx")
+#set heading(numbering: "1.1")
+= Revenue <revenue>
+#docx.style("Notice")[Results are provisional.]
+See @revenue on #ref(<revenue>, form: "page").
+```
+
+Use the paragraph style ID or its exact display name. The directive accepts
+one or more plain paragraphs. Unknown styles fail compilation. On other
+targets the body remains visible and the template is ignored. Explicit Typst
+run formatting can override inherited values. The Rust entry point
+`docx_with_template` accepts a borrowed DOCX byte slice.
+
+The importer reads only word/styles.xml (up to 4 MiB uncompressed from a
+package up to 64 MiB). It merges supported paragraph and character properties
+with built-in defaults. It omits themes, table styles, headers, footers,
+numbering definitions, macros, relationships and body content. Use literal
+colors and font names when theme resolution matters. This feature creates
+a fresh document and cannot replace placeholders in existing body text.

@@ -7,7 +7,7 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    foreach ($name in 'office','graphics','math','math-extended','table-header') {
+    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded') {
         $path = Join-Path $Directory "$name.docx"
         $doc = $word.Documents.Open($path, $false, $true, $false)
         try {
@@ -29,6 +29,39 @@ try {
                 if ($doc.TablesOfContents.Item(1).Range.Paragraphs.Count -lt 2) {
                     throw 'Table of contents update failed'
                 }
+            }
+            if ($name -eq 'branded') {
+                $notice = $doc.Paragraphs.Item(2).Range
+                if ($notice.Font.Size -ne 13 -or $notice.Font.Bold -eq 0 -or
+                    $doc.Footnotes.Count -ne 0) { throw 'Template formatting or isolation failed' }
+            }
+            if ($name -eq 'fields') {
+                $null = $doc.Fields.Update()
+                $numbers = foreach ($p in $doc.Paragraphs) {
+                    $value = $p.Range.ListFormat.ListString
+                    if ($value) { $value }
+                }
+                $refs = foreach ($f in $doc.Fields) {
+                    if ($f.Code.Text -match '^\s*(REF|PAGEREF)\s') { $f.Result.Text }
+                }
+                if (($numbers -join ',') -ne '1,1.1,2,2.1' -or ($refs -join ',') -ne '2.1,2,1.1') {
+                    throw "Word numbering or references failed ($numbers / $refs)"
+                }
+                # Insert a first-level paragraph in the same numbering sequence.
+                $first = $doc.Paragraphs.Item(1).Range
+                $first.InsertParagraphAfter()
+                $second = $doc.Paragraphs.Item(2).Range
+                $second.InsertBefore('New heading')
+                $second.Style = -2
+                $list = $doc.Paragraphs.Item(1).Range.ListFormat.ListTemplate
+                $second.ListFormat.ApplyListTemplateWithLevel($list,$true,2,1,1)
+                $doc.Repaginate()
+                $null = $doc.Fields.Update()
+                $after = foreach ($f in $doc.Fields) {
+                    if ($f.Code.Text -match '^\s*REF\s') { $f.Result.Text }
+                }
+                if (($after -join ',') -ne '3.1,2.1') { throw "Stale heading references: $after" }
+                [ordered]@{file='fields';numbering=$numbers;references=$refs;after=$after} | ConvertTo-Json -Compress
             }
             if ($name -eq 'math-extended' -and ($summary.equations -ne 6 -or
                 $summary.images -ne 0)) { throw 'Expected six editable equations' }
@@ -98,5 +131,35 @@ try {
         }
         if (($kinds | Sort-Object) -join ',' -ne '4,5,51,57') { throw "Chart types: $kinds" }
         [ordered]@{file='charts';types=$kinds;updated=4321} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'enterprise.xlsx'),0,$true)
+    try {
+        $sheet = $book.Worksheets.Item(1)
+        $table = $sheet.ListObjects.Item('SalesData')
+        $chart = $sheet.ChartObjects(1).Chart
+        $excel.CalculateFull()
+        $old = $sheet.Range('B4').Value2
+        $sheet.Range('B2').Value2 = 32.0
+        $excel.CalculateFull()
+        $new = $sheet.Range('B4').Value2
+        $a = $chart.SeriesCollection(1).Values
+        $b = $chart.SeriesCollection(2).Values
+        if ($table.ListRows.Count -ne 2 -or !$table.ShowTotals -or $old -ne 27 -or $new -ne 47 -or
+            $chart.SeriesCollection().Count -ne 2 -or $a.GetValue($a.GetLowerBound(0)) -ne 32 -or
+            $b.GetValue($b.GetLowerBound(0)) -ne 7) { throw 'Table or chart update failed' }
+        [ordered]@{file='enterprise';initial=$old;updated=$new;series=2} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'rules.xlsx'),0,$true)
+    try {
+        $sheet = $book.Worksheets.Item(1)
+        $layout = $book.Worksheets.Item(2)
+        $score = $sheet.Range('B2')
+        if ($sheet.Range('A2').Validation.Type -ne 3 -or $score.Validation.Type -ne 1 -or
+            $score.FormatConditions.Count -ne 1 -or !$score.Validation.Value -or
+            !$layout.Rows.Item(3).Hidden -or !$layout.Columns.Item(2).Hidden -or
+            $layout.Range('A1').Font.Size -ne 14) { throw 'Missing rules or layout' }
+        $score.Value2 = 101.0
+        if ($score.Validation.Value) { throw 'Out-of-range value passed validation' }
+        [ordered]@{file='rules';list=$true;integer=$true;rangeChecked=$true} | ConvertTo-Json -Compress
     } finally { $book.Close($false) }
 } finally { $excel.Quit() }

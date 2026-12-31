@@ -1055,6 +1055,12 @@ impl NativeRuleMap {
             // ContextElem is as special as SequenceElem and StyledElem and
             // could, in theory, also be special cased in realization.
             rules.register(target, crate::foundations::CONTEXT_RULE);
+            if target != Target::Docx {
+                rules.register(target, empty::<crate::docx::TemplateElem>());
+                rules.register::<crate::docx::StyleElem>(target, |elem, _, _| {
+                    Ok(elem.body.clone())
+                });
+            }
             if target != Target::Xlsx {
                 rules.register(target, crate::excel::WORKBOOK_UNSUPPORTED_RULE);
             }

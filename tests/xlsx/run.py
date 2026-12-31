@@ -63,6 +63,14 @@ class Package:
         strings = self.parts.get("xl/sharedStrings.xml", [])
         self.strings = ["".join(s.itertext()) for s in strings]
 
+    def related(self, path, link, kind):
+        base, name = posixpath.split(path)
+        rels = self.parts[f"{base}/_rels/{name}.rels"]
+        rel, = [r for r in rels if r.get("Id") == link.attrib[R + "id"]]
+        if not rel.attrib["Type"].endswith("/" + kind) or rel.get("TargetMode") == "External":
+            raise AssertionError(f"invalid {kind} relationship for {path}")
+        return posixpath.normpath(posixpath.join(base, rel.attrib["Target"])).lstrip("/")
+
     def cells(self, name):
         return {c.get("r"): c for c in self.sheets[name].iter(X + "c")}
 
@@ -82,6 +90,8 @@ class XlsxTests(unittest.TestCase):
     def setUpClass(cls):
         cls.sales = Package(cli("compile", "--format", "xlsx", SALES, "-"))
         cls.types = Package(cli("compile", "-f", "xlsx", HERE / "types.typ", "-"))
+        cls.enterprise = Package(cli("compile", "-f", "xlsx", HERE / "enterprise.typ", "-"))
+        cls.rules = Package(cli("compile", "-f", "xlsx", HERE / "rules.typ", "-"))
 
     def reject(self, source, error="error:"):
         cli("compile", "-f", "xlsx", "-", "-", source=source, error=error)
@@ -207,17 +217,9 @@ class XlsxTests(unittest.TestCase):
         drawing = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
         main = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 
-        def related(path, link, kind):
-            base, name = posixpath.split(path)
-            rels = book.parts[f"{base}/_rels/{name}.rels"]
-            rel, = [r for r in rels if r.get("Id") == link.attrib[R + "id"]]
-            self.assertTrue(rel.attrib["Type"].endswith("/" + kind))
-            self.assertNotEqual(rel.get("TargetMode"), "External")
-            return posixpath.normpath(posixpath.join(base, rel.attrib["Target"])).lstrip("/")
-
         sheet = book.sheets["Sales Data"]
         link, = sheet.iter(X + "drawing")
-        path = related("xl/worksheets/sheet1.xml", link, "drawing")
+        path = book.related("xl/worksheets/sheet1.xml", link, "drawing")
         expected = {
             (4, 1): ("barChart", "col", "Sales by region"),
             (13, 1): ("barChart", "bar", "Regional totals"),
@@ -230,7 +232,7 @@ class XlsxTests(unittest.TestCase):
             self.assertIn(pos, expected)
             kind, direction, title = expected.pop(pos)
             link, = anchor.iter(chart + "chart")
-            part = book.parts[related(path, link, "chart")]
+            part = book.parts[book.related(path, link, "chart")]
             label = part.find(f"{chart}chart/{chart}title")
             self.assertEqual("".join(t.text for t in label.iter(main + "t")), title)
             shape = part.find(f".//{chart}plotArea/{chart}{kind}")
@@ -268,6 +270,169 @@ class XlsxTests(unittest.TestCase):
                     + ',), excel.row("Name", "Sales"), excel.row("East", 1), '
                     'excel.row("South", 2), excel.row("North", 3)))'
                 )
+
+    def test_structured_table(self):
+        book = self.enterprise
+        link, = book.sheets["Sales"].iter(X + "tablePart")
+        table = book.parts[book.related("xl/worksheets/sheet1.xml", link, "table")]
+        self.assertEqual(table.get("displayName"), "SalesData")
+        self.assertEqual(table.get("ref"), "A1:C4")
+        self.assertEqual(table.get("totalsRowCount"), "1")
+        self.assertEqual(table.find(X + "autoFilter").get("ref"), "A1:C3")
+        columns = list(table.iter(X + "tableColumn"))
+        cells = book.cells("Sales")
+        self.assertEqual([c.get("name") for c in columns], ["区域", "金额", "成本"])
+        self.assertEqual([book.string(cells[a]) for a in ("A1", "B1", "C1")],
+                         ["区域", "金额", "成本"])
+        self.assertEqual(columns[1].get("totalsRowFunction"), "sum")
+        self.assertEqual(cells["B4"].findtext(X + "f"), "SUBTOTAL(109,[金额])")
+        self.assertEqual([book.string(cells[a]) for a in ("A2", "A3")], ["East", "West"])
+        self.assertEqual([float(cells[a].findtext(X + "v")) for a in ("B2", "B3", "C2", "C3")],
+                         [12, 15, 7, 8])
+        formats = {f.get("numFmtId"): f.get("formatCode")
+                   for f in book.styles.findall(f"{X}numFmts/{X}numFmt")}
+        formats["2"] = "0.00"  # Built-in Excel number format.
+        for ref in ["B2", "B3"]:
+            self.assertEqual(formats[book.style(cells[ref]).get("numFmtId")], "0.00")
+
+    def test_table_charts(self):
+        book = self.enterprise
+        chart = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+        main = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+        link, = book.sheets["Sales"].iter(X + "drawing")
+        path = book.related("xl/worksheets/sheet1.xml", link, "drawing")
+        expected = {"barChart": ("对比", 2), "pieChart": ("收入占比", 1)}
+        for anchor in book.parts[path]:
+            link, = anchor.iter(chart + "chart")
+            part = book.parts[book.related(path, link, "chart")]
+            kind, = [k for k in expected if part.find(f".//{chart}{k}") is not None]
+            title, count = expected.pop(kind)
+            title_el = part.find(f"{chart}chart/{chart}title")
+            self.assertEqual("".join(t.text for t in title_el.iter(main + "t")), title)
+            series = list(part.iter(chart + "ser"))
+            self.assertEqual(len(series), count)
+            for i, ser in enumerate(series):
+                self.assertEqual(ser.findtext(f"{chart}tx/{chart}v"), ["收入", "成本"][i])
+                cats, vals = ser.find(chart + "cat"), ser.find(chart + "val")
+                self.assertEqual(cats.findtext(f".//{chart}f"), "Sales!$A$2:$A$3")
+                self.assertEqual([v.text for v in cats.iter(chart + "v")], ["East", "West"])
+                col = "BC"[i]
+                self.assertEqual(vals.findtext(f".//{chart}f"), f"Sales!${col}$2:${col}$3")
+                self.assertEqual([float(v.text) for v in vals.iter(chart + "v")],
+                                 [[12, 15], [7, 8]][i])
+        self.assertFalse(expected)
+
+    def test_validation_and_conditions(self):
+        book = self.rules
+        sheet = book.sheets["Rules"]
+        validations = {v.get("sqref"): v for v in sheet.iter(X + "dataValidation")}
+        self.assertEqual(set(validations), {"A2:A4", "B2:B4"})
+        choices, score = validations["A2:A4"], validations["B2:B4"]
+        self.assertEqual(choices.get("type"), "list")
+        self.assertEqual(choices.findtext(X + "formula1"), '"是,否"')
+        self.assertEqual(score.get("type"), "whole")
+        self.assertEqual(score.get("operator", "between"), "between")
+        self.assertEqual(float(score.findtext(X + "formula1")), 0)
+        self.assertEqual(float(score.findtext(X + "formula2")), 100)
+        rule_range, = sheet.iter(X + "conditionalFormatting")
+        self.assertEqual(rule_range.get("sqref"), "B2:B4")
+        rule, = rule_range.iter(X + "cfRule")
+        self.assertEqual(rule.get("type"), "cellIs")
+        self.assertEqual(rule.get("operator"), "greaterThanOrEqual")
+        self.assertEqual(float(rule.findtext(X + "formula")), 80)
+        differential = book.styles.find(X + "dxfs")[int(rule.get("dxfId"))]
+        colors = differential.find(f"{X}fill/{X}patternFill")
+        self.assertIn("FF00FF00", [c.get("rgb") for c in colors])
+
+    def test_hidden_dimensions_and_heights(self):
+        sheet = self.rules.sheets["Layout"]
+        rows = list(sheet.iter(X + "row"))
+        self.assertEqual([r.get("r") for r in rows if r.get("hidden") == "1"], ["3"])
+        self.assertEqual([float(r.get("ht")) for r in rows[:2]], [24, 18])
+        self.assertEqual([(c.get("min"), c.get("max")) for c in sheet.iter(X + "col")
+                          if c.get("hidden") == "1"], [("2", "2")])
+        cells = self.rules.cells("Layout")
+        self.assertEqual(cells["B3"].findtext(X + "f"), "SUM(Rules!B2:B4)")
+        self.assertEqual(cells["C2"].findtext(X + "f"), "B3/B2")
+
+    def test_cell_and_formula_borders_and_fonts(self):
+        book = self.rules
+        cells = book.cells("Layout")
+        for ref, size, color, edges in [
+            ("A1", 14, "FF184966", dict.fromkeys(("top", "bottom", "left", "right"), "thin")),
+            ("C2", 12, "FFAE3840", {"top": "double", "bottom": "thin"}),
+        ]:
+            style = book.style(cells[ref])
+            self.assertEqual(style.find(X + "alignment").get("vertical"), "center")
+            font = book.styles.find(X + "fonts")[int(style.get("fontId"))]
+            self.assertEqual(font.find(X + "name").get("val"), "Arial")
+            self.assertEqual(float(font.find(X + "sz").get("val")), size)
+            border = book.styles.find(X + "borders")[int(style.get("borderId"))]
+            for edge in ("top", "bottom", "left", "right"):
+                side = border.find(X + edge)
+                self.assertEqual(side.get("style"), edges.get(edge))
+                if edge in edges:
+                    self.assertEqual(side.find(X + "color").get("rgb"), color)
+
+    def test_invalid_tables(self):
+        src = (HERE / "enterprise.typ").read_text(encoding="utf8")
+        for original, invalid in [
+            ('name: "SalesData"', 'name: "Bad Name"'),
+            ('data: records', 'data: ()'),
+            ('key: "cost"', 'key: "missing"'),
+            ('key: "cost"', 'key: "amount"'),
+            ('title: "成本"', 'title: "金额"'),
+            ('total: "sum"', 'total: "unknown"'),
+            ('table: excel.table', 'auto-filter: true, table: excel.table'),
+            ('table: excel.table', 'excel.row(1), table: excel.table'),
+        ]:
+            with self.subTest(invalid=invalid):
+                self.assertIn(original, src)
+                self.reject(src.replace(original, invalid))
+
+    def test_invalid_chart_series(self):
+        src = (HERE / "enterprise.typ").read_text(encoding="utf8")
+        for original, invalid in [
+            ('chart("column"', 'chart("pie"'),
+            ('"成本", "C2:C3"', '"收入", "C2:C3"'),
+            ('"成本", "C2:C3"', '" ", "C2:C3"'),
+            ('"成本", "C2:C3"', '"成本", "C2:C4"'),
+            ('excel.series("成本", "C2:C3")', '42'),
+        ]:
+            with self.subTest(invalid=invalid):
+                self.assertIn(original, src)
+                self.reject(src.replace(original, invalid))
+
+    def test_chart_bounds_include_hidden_rows_and_columns(self):
+        for anchor, setting in [("XEW1", "hidden-columns: (16384,)"),
+                                ("A1048562", "hidden-rows: (1048576,)")]:
+            src = ('#excel.workbook(excel.sheet("Data", excel.row("x", 2), '
+                   f'charts: (excel.chart("bar", "A1", "B1", at: "{anchor}"),)'
+                   ', SETTINGS))')
+            cli("compile", "-f", "xlsx", "-", "-", source=src.replace("SETTINGS", ""))
+            self.reject(src.replace("SETTINGS", setting), "outside the worksheet")
+
+    def test_invalid_rules_and_dimensions(self):
+        for spec in [
+            'validations: (excel.validation("A1:A2", choices: ("a,b",)),)',
+            'validations: (excel.validation("A1", choices: ("yes",), min: 1),)',
+            'validations: (excel.validation("A1:A2", min: 9, max: 2),)',
+            'validations: (excel.validation("A1:A2", min: 1), excel.validation("A2:A3", max: 4))',
+            'validations: (excel.validation("A1", choices: ("x" * 256,)),)',
+            'conditions: (excel.condition("XFE1", ">", 42, fill-color: "#FFFFFF"),)',
+            'conditions: (excel.condition("A1", ">", 42),)',
+            'conditions: (excel.condition("A1", "?", 42, font-color: "#FFFFFF"),)',
+            'hidden-rows: (0,)', 'hidden-columns: (16385,)', 'heights: (1000,)',
+        ]:
+            with self.subTest(spec=spec):
+                self.reject(f'#excel.workbook(excel.sheet("S", {spec}, excel.row(1)))')
+
+    def test_invalid_style_properties(self):
+        for prop in ['font-size: 0', 'border: "bogus"', 'valign: "bogus"',
+                     'border: (bottom: "bogus")', 'border: (middle: "double")',
+                     'border: "thin", border-color: "not-rgb"']:
+            with self.subTest(prop=prop):
+                self.reject(f'#excel.workbook(excel.sheet("S", excel.row(excel.cell(1, {prop}))))')
 
     def test_workbook_root(self):
         for src in ["", "Plain text", SIMPLE + "\n" + SIMPLE, SIMPLE + "\ntrailing text"]:

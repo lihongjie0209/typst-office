@@ -30,7 +30,7 @@ python3 tests/office.py target/release/typst
   Keep identifiers and long account numbers as strings. A leading equals
   sign in a string stays literal.
 * Wrap values in `excel.cell` to set `bold`, `italic`, `underline`, `font-color`,
-  `fill-color`, `number-format`, `align`, `wrap`, `rowspan` or `colspan`.
+  `fill-color`, `number-format`, `align`, `valign`, `wrap`, `rowspan` or `colspan`.
   Formulas accept the same options.
 * Use `excel.formula` for trusted expressions with English function names and
   comma separators. Supply an accurate cached `result` for readers without
@@ -50,7 +50,7 @@ warnings with `--office-strict`. Library users can compile a
 
 ## Editable charts
 
-Add a tuple of charts to the sheet. Each chart has one data series. Supply
+Add a tuple of charts to the sheet. The original single-range form remains supported. Supply
 two same-length vertical ranges on that sheet and a distinct top-left anchor.
 Use `column`, `bar`, `line` or `pie`. Declare every referenced cell in the rows.
 The workbook may contain up to 128 charts and 1,000,000 total points.
@@ -65,3 +65,49 @@ See `tests/xlsx/charts.typ` for a complete example.
   excel.row("West", 80),
 ))
 ```
+
+## Named tables and multiple series
+
+```typ
+#excel.workbook(excel.sheet(
+  "Sales",
+  table: excel.table(
+    name: "SalesData",
+    data: ((region: "East", revenue: 12, cost: 7),
+           (region: "West", revenue: 15, cost: 8)),
+    columns: (
+      (key: "region", title: "Region"),
+      (key: "revenue", title: "Sales", format: "0.00", total: "sum"),
+      (key: "cost", title: "Cost"),
+    ),
+  ),
+  charts: (excel.chart("column", "A2:A3", (
+    excel.series("Revenue", "B2:B3"),
+    excel.series("Cost", "C2:C3"),
+  ), at: "E2"),),
+))
+```
+
+A sheet can contain one native table at A1. Supply records with all selected
+keys. Columns follow declaration order. The table owns its rows and filter,
+so omit positional rows and sheet-level auto-filter. Names must be unique
+across the workbook. Totals support sum, average, count, count-numbers,
+min, max, std-dev and var. Excel recalculates totals on open. Charts reference
+explicit cell ranges. Column, bar and line charts support up to 255 named
+series. Pie charts accept one.
+
+## Input rules and appearance
+
+Attach arrays to `excel.sheet`, as in `tests/xlsx/rules.typ`.
+
+- `validations: (excel.validation("A2:A4", choices: ("Yes", "No")),)`
+  adds a dropdown. Inline choices have a combined 255 UTF-16 unit limit
+  including separators. Use `min`, `max` and `integer: true` for numeric
+  input. Validation ranges cannot overlap. Excel applies these rules on
+  user input. The exporter does not check existing values against them.
+- `conditions: (excel.condition("B2:B4", ">=", 80, fill-color: "#00FF00"),)`
+  adds conditional formatting. Use font-color, fill-color or both.
+- `heights` specifies row heights in points. The arrays `hidden-rows` and
+  `hidden-columns` use one-based indices. Cells and formulas also accept
+  `font-name`, numeric `font-size` in points, `border-color`, and `border`
+  as a style string or a dictionary such as `(top: "thin", bottom: "double")`.

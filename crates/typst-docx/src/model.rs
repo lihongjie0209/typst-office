@@ -8,17 +8,54 @@ pub(crate) enum Node {
     Page(Box<crate::encode::running::Section>),
     Image(crate::image::Image),
     Equation(typst_library::foundations::Content),
-    Table { headers: usize, columns: crate::table::Columns, rows: Vec<Vec<Cell>> },
-    Paragraph { heading: Option<usize>, body: Vec<Node> },
+    Table {
+        headers: usize,
+        columns: crate::table::Columns,
+        rows: Vec<Vec<Cell>>,
+    },
+    Paragraph {
+        heading: Option<usize>,
+        style: Option<usize>,
+        body: Vec<Node>,
+    },
     Text(String, RunStyle),
-    Footnote { label: Option<Label>, body: Vec<Node> },
-    NoteRef { target: Label, span: Span },
+    HeadingNumber {
+        dest: Location,
+        pattern: typst_library::model::NumberingPattern,
+        text: String,
+    },
+    Reference {
+        dest: Location,
+        page: bool,
+        text: String,
+        style: RunStyle,
+    },
+    Footnote {
+        label: Option<Label>,
+        body: Vec<Node>,
+    },
+    NoteRef {
+        target: Label,
+        span: Span,
+    },
     Linebreak,
     Pagebreak,
-    List { ordered: bool, items: Vec<Vec<Node>> },
-    Link { url: String, body: Vec<Node> },
-    InternalLink { dest: Location, body: Vec<Node> },
-    Outline { depth: Option<usize>, entries: Vec<OutlineEntry> },
+    List {
+        ordered: bool,
+        items: Vec<Vec<Node>>,
+    },
+    Link {
+        url: String,
+        body: Vec<Node>,
+    },
+    InternalLink {
+        dest: Location,
+        body: Vec<Node>,
+    },
+    Outline {
+        depth: Option<usize>,
+        entries: Vec<OutlineEntry>,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -3358,6 +3358,7 @@ version = "0.15.1"
 dependencies = [
  "comemo",
  "ecow",
+ "roxmltree 0.21.1",
  "typst-layout",
  "typst-library",
  "typst-render",

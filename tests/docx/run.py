@@ -62,6 +62,186 @@ class DocxTests(unittest.TestCase):
                 for part in a.namelist():
                     self.assertEqual(a.read(part), b.read(part), part)
 
+    def test_template_directive_and_named_paragraph_styles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brand.docx"
+            source = Path(tmp) / "main.typ"
+            styles = f"""<w:styles xmlns:w="{W[1:-1]}">
+                <w:style w:type="paragraph" w:styleId="Alert">
+                    <w:name w:val="重点提示"/><w:basedOn w:val="Normal"/>
+                    <w:rPr><w:color w:val="184966"/></w:rPr>
+                </w:style>
+            </w:styles>"""
+            with zipfile.ZipFile(path, "w") as package:
+                package.writestr("word/styles.xml", styles)
+            source.write_text('#docx.template("brand.docx")\n'
+                              '#docx.style("重点提示")[One]\n'
+                              '#docx.style("Alert")[Two\n\nThree]\n'
+                              'Four', encoding="utf8")
+            data = self.cli("compile", "--office-strict", "-f", "docx", source, "-")
+            with zipfile.ZipFile(io.BytesIO(data)) as package:
+                doc = ET.fromstring(package.read("word/document.xml"))
+            paragraphs = [(text(p), p.find(f"{W}pPr/{W}pStyle").get(W + "val"))
+                          for p in doc.iter(W + "p") if text(p)]
+            self.assertEqual(paragraphs, [("One", "Alert"), ("Two", "Alert"),
+                                          ("Three", "Alert"), ("Four", "Normal")])
+            self.cli("compile", "--docx-template", path, "-f", "docx", source, "-",
+                     error="cannot combine")
+            previous = path.read_bytes()
+            self.cli("compile", source, path, error="cannot overwrite")
+            self.assertEqual(path.read_bytes(), previous)
+            source.write_text('#docx.template("brand.docx")\n#docx.template("brand.docx")',
+                              encoding="utf8")
+            self.cli("compile", "-f", "docx", source, "-", error="once")
+            source.write_text('#docx.template("brand.docx")\n#docx.style("Unknown")[x]',
+                              encoding="utf8")
+            self.cli("compile", "-f", "docx", source, "-", error="unknown DOCX paragraph style")
+            self.assertTrue(self.cli("compile", "-f", "pdf", source, "-").startswith(b"%PDF"))
+
+    def test_template_dependencies_and_output_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            template = Path(tmp) / "source.docx"
+            self.cli("compile", SOURCE, template)
+            previous = template.read_bytes()
+            args = ("compile", "--docx-template", template)
+            self.cli(*args, SOURCE, template, error="cannot overwrite")
+            self.cli(*args, SOURCE, Path(tmp) / "file.pdf", error="requires DOCX")
+            self.cli(*args, "--deps", template, SOURCE, Path(tmp) / "out.docx",
+                     error="cannot overwrite")
+            self.assertEqual(template.read_bytes(), previous)
+            deps = Path(tmp) / "deps.json"
+            self.cli(*args, "--deps", deps, "--deps-format", "json", SOURCE,
+                     Path(tmp) / "out.docx")
+            paths = json.loads(deps.read_text(encoding="utf8"))["inputs"]
+            self.assertIn(template.resolve(), [Path(p).resolve() for p in paths])
+
+    def test_template_styles_are_canonical_and_isolated(self):
+        # Word often assigns numeric style IDs even to its built-in styles.
+        for normal, heading, normal_name, heading_name in [
+            ("Normal", "Heading1", "Normal", "Heading 1"),
+            ("4", "27", "Normal", "Heading 1"),
+            ("5", "28", "正文", "标题 1"),
+        ]:
+            with self.subTest(heading=heading), tempfile.TemporaryDirectory() as tmp:
+                xml = f"""<w:styles xmlns:w="{W[1:-1]}">
+                  <w:docDefaults><w:rPrDefault><w:rPr>
+                    <w:sz w:val="26"/>
+                  </w:rPr></w:rPrDefault></w:docDefaults>
+                  <w:style w:type="paragraph" w:styleId="{normal}" w:default="1">
+                    <w:name w:val="{normal_name}"/>
+                    <w:rPr><w:color w:val="332211"/></w:rPr>
+                  </w:style>
+                  <w:style w:type="paragraph" w:styleId="{heading}">
+                    <w:name w:val="{heading_name}"/>
+                    <w:basedOn w:val="{normal}"/><w:next w:val="{normal}"/>
+                    <w:pPr>
+                      <w:numPr><w:numId w:val="872"/></w:numPr>
+                      <w:outlineLvl w:val="0"/>
+                    </w:pPr>
+                    <w:rPr><w:color w:val="126686"/></w:rPr>
+                  </w:style>
+                </w:styles>"""
+                template = Path(tmp) / "参考 样式.docx"
+                with zipfile.ZipFile(template, "w") as z:
+                    z.writestr("word/styles.xml", xml)
+                    z.writestr("word/document.xml", "<unused>Original text</unused>")
+                    z.writestr("word/vbaProject.bin", b"unrelated")
+                    z.writestr("word/_rels/styles.xml.rels", "<unused/>")
+                data = self.cli("compile", "--docx-template", template, "-f", "docx", SOURCE, "-")
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    self.assertNotIn("word/vbaProject.bin", z.namelist())
+                    self.assertNotIn("word/_rels/styles.xml.rels", z.namelist())
+                    styles = ET.fromstring(z.read("word/styles.xml"))
+                    doc = ET.fromstring(z.read("word/document.xml"))
+                ids = [s.attrib[W + "styleId"] for s in styles.findall(W + "style")]
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertIn("Normal", ids)
+                for level in range(1, 10):
+                    self.assertIn(f"Heading{level}", ids)
+                size = styles.find(f"{W}docDefaults/{W}rPrDefault/{W}rPr/{W}sz")
+                self.assertEqual(size.attrib[W + "val"], "26")
+                for sid, color in [("Normal", "332211"), ("Heading1", "126686")]:
+                    style = styles.find(f"{W}style[@{W}styleId='{sid}']")
+                    prop = style.find(f"{W}rPr/{W}color")
+                    self.assertEqual(prop.attrib[W + "val"], color)
+                    self.assertIsNone(style.find(f".//{W}numPr"))
+                h1 = styles.find(f"{W}style[@{W}styleId='Heading1']")
+                for ref in ["basedOn", "next"]:
+                    self.assertEqual(h1.find(W + ref).attrib[W + "val"], "Normal")
+                self.assertNotIn("Original text", text(doc))
+                for name in ["Normal", "Heading1", "Heading2"]:
+                    self.assertIsNotNone(doc.find(f".//{W}pStyle[@{W}val='{name}']"))
+
+    def test_template_rejects_invalid_or_oversized_parts_without_writing_output(self):
+        start = f'<w:styles xmlns:w="{W[1:-1]}">'
+        end = "</w:styles>"
+        for case, content in [
+            ("broken ZIP", None), ("missing styles", None),
+            ("malformed XML", start), ("wrong root", "<other/>"),
+            ("DTD", '<!DOCTYPE styles [<!ELEMENT styles ANY>]>' + start + end),
+            ("large styles", start + " " * (4 * 1024 * 1024) + end),
+            ("large archive", start + end),
+            ("cyclic inheritance", start + '<w:style w:type="paragraph" w:styleId="Normal">'
+             '<w:name w:val="Normal"/><w:basedOn w:val="Normal"/></w:style>' + end),
+        ]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                template = Path(tmp) / "input.docx"
+                output = Path(tmp) / "output.docx"
+                output.write_bytes(b"preserve this")
+                if case == "broken ZIP":
+                    template.write_bytes(b"PK")
+                else:
+                    mode = "w"
+                    if case == "large archive":
+                        # Sparse prefix keeps the ZIP valid without storing 64 MiB.
+                        with template.open("wb") as f:
+                            f.truncate(64 * 1024 * 1024)
+                        mode = "a"
+                    with zipfile.ZipFile(template, mode, zipfile.ZIP_DEFLATED) as z:
+                        if content is not None:
+                            z.writestr("word/styles.xml", content)
+                self.cli("compile", "--docx-template", template, SOURCE, output, error="error:")
+                self.assertEqual(output.read_bytes(), b"preserve this")
+
+    def test_native_heading_numbering_and_reference_fields(self):
+        parts = self.fixture("fields.typ")
+        doc = parts["word/document.xml"]
+        numbering = parts["word/numbering.xml"]
+        expected = [("Introduction", 0), ("Scope", 1), ("Results", 0), ("Summary", 1)]
+        headings = []
+        for par in doc.iter(W + "p"):
+            style = par.find(f"{W}pPr/{W}pStyle")
+            if style is None or not style.attrib[W + "val"].startswith("Heading"):
+                continue
+            props = par.find(f"{W}pPr/{W}numPr")
+            level = int(props.find(W + "ilvl").attrib[W + "val"])
+            self.assertEqual(style.attrib[W + "val"], f"Heading{level + 1}")
+            headings.append((text(par), level))
+            num_id = props.find(W + "numId").attrib[W + "val"]
+            num, = numbering.findall(f"{W}num[@{W}numId='{num_id}']")
+            abstract = num.find(W + "abstractNumId").attrib[W + "val"]
+            definition, = numbering.findall(f"{W}abstractNum[@{W}abstractNumId='{abstract}']")
+            fmt = definition.find(f"{W}lvl[@{W}ilvl='{level}']/{W}lvlText")
+            self.assertEqual(fmt.attrib[W + "val"], ["%1", "%1.%2"][level])
+        self.assertEqual(headings, expected)
+
+        anchors = {text(link): link.get(W + "anchor") for link in doc.iter(W + "hyperlink")}
+        scope, summary = anchors["Back to scope"], anchors["Back to summary"]
+        self.assertNotEqual(scope, summary)
+        for name in [scope, summary]:
+            self.assertIsNotNone(doc.find(f".//{W}bookmarkStart[@{W}name='{name}']"))
+        refs = []
+        for field in doc.iter(W + "instrText"):
+            name, target, *switches = field.text.split()
+            if name in ("REF", "PAGEREF"):
+                self.assertIn(r"\h", switches)
+                if name == "REF":
+                    self.assertIn(r"\w", switches)
+                refs.append((name, target))
+        self.assertEqual(refs, [("REF", summary), ("PAGEREF", summary), ("REF", scope)])
+        self.assertIn("Section 2.1", text(doc).replace("\u00a0", " "))
+        self.assertIn("Section 1.1", text(doc).replace("\u00a0", " "))
+
     def test_page_selection(self):
         self.cli(
             "compile", "--format", "docx",

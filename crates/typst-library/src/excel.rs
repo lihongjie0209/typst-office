@@ -2,7 +2,7 @@
 //! string, a number, a date and a formula remain distinct in the workbook.
 
 #![expect(clippy::too_many_arguments, reason = "cell styles are named Typst parameters")]
-use crate::diag::bail;
+use crate::diag::{StrResult, bail};
 use crate::foundations::{
     Array, Dict, IntoValue, Module, Scope, ShowFn, Str, Value, dict, elem, func,
 };
@@ -13,6 +13,10 @@ pub(super) fn module() -> Module {
     scope.define_elem::<WorkbookElem>();
     scope.define_func::<sheet>();
     scope.define_func::<chart>();
+    scope.define_func::<series>();
+    scope.define_func::<table>();
+    scope.define_func::<validation>();
+    scope.define_func::<condition>();
     scope.define_func::<row>();
     scope.define_func::<cell>();
     scope.define_func::<formula>();
@@ -59,6 +63,18 @@ pub fn sheet(
     #[named]
     #[default]
     widths: Array,
+    /// Row heights in points, from the first row down.
+    #[named]
+    #[default]
+    heights: Array,
+    /// One-based indices of the rows to hide.
+    #[named]
+    #[default]
+    hidden_rows: Array,
+    /// One-based indices of the columns to hide.
+    #[named]
+    #[default]
+    hidden_columns: Array,
     /// Whether to add filter controls to the first row.
     #[named]
     #[default(false)]
@@ -67,19 +83,140 @@ pub fn sheet(
     #[named]
     #[default]
     charts: Array,
+    /// Input restrictions created with `excel.validation`.
+    #[named]
+    #[default]
+    validations: Array,
+    /// Conditional formatting rules created with `excel.condition`.
+    #[named]
+    #[default]
+    conditions: Array,
+    /// A native data table starting at A1. This replaces positional rows
+    /// and supplies its own filter controls.
+    #[named]
+    table: Option<Dict>,
 ) -> Dict {
-    dict! {
+    let mut props = dict! {
         "name" => name,
         "rows" => rows,
         "freeze-rows" => freeze_rows,
         "freeze-columns" => freeze_columns,
         "widths" => widths,
+        "heights" => heights,
+        "hidden-rows" => hidden_rows,
+        "hidden-columns" => hidden_columns,
         "auto-filter" => auto_filter,
         "charts" => charts,
+        "validations" => validations,
+        "conditions" => conditions,
+    };
+    if let Some(spec) = table {
+        props.insert("table".into(), Value::Dict(spec));
+    }
+    props
+}
+
+/// Creates a named Excel table from records and an ordered column list.
+///
+/// Each column selects a record field with `key`. Its optional `title`,
+/// `format`, and `total` set the heading, number format and subtotal
+/// function. A subtotal can be `"sum"`, `"average"`, `"min"`, `"max"`,
+/// `"count"`, `"count-numbers"`, `"std-dev"` or `"var"`.
+#[func(since = "unreleased")]
+pub fn table(
+    /// A nonempty array of dictionaries with a value for every selected key.
+    #[named]
+    data: Option<Array>,
+    /// The columns to display, in order.
+    #[named]
+    columns: Option<Array>,
+    /// A unique workbook-wide Excel table name.
+    #[named]
+    name: Option<Str>,
+) -> StrResult<Dict> {
+    Ok(dict! {
+        "data" => data.ok_or("missing table data")?,
+        "columns" => columns.ok_or("missing table columns")?,
+        "name" => name.ok_or("missing table name")?,
+    })
+}
+
+/// Restricts new entries in a worksheet range using an Excel validation rule.
+///
+/// Use either a dropdown list or one or both inclusive numeric bounds.
+#[func(since = "unreleased")]
+pub fn validation(
+    /// A cell or rectangular range, for example `"A2:A20"`.
+    range: Str,
+    /// A non-empty list of literal strings without commas.
+    #[named]
+    choices: Option<Array>,
+    /// The smallest allowed number.
+    #[named]
+    min: Option<Value>,
+    /// The largest allowed number.
+    #[named]
+    max: Option<Value>,
+    /// Restrict input to whole numbers.
+    #[named]
+    #[default(false)]
+    integer: bool,
+) -> Dict {
+    let mut props = dict! { "range" => range, "integer" => integer };
+    for (name, value) in
+        [("choices", choices.map(Value::Array)), ("min", min), ("max", max)]
+    {
+        if let Some(value) = value {
+            props.insert(name.into(), value);
+        }
+    }
+    props
+}
+
+/// Colors worksheet cells that satisfy a numeric comparison.
+#[func(since = "unreleased")]
+pub fn condition(
+    /// A cell or rectangular range, for example `"B2:B20"`.
+    range: Str,
+    /// One of `"="`, `"!="`, `"<"`, `"<="`, `">"` or `">="`.
+    operator: Str,
+    /// The number to compare against.
+    value: Value,
+    /// The text color to apply when the condition holds.
+    #[named]
+    font_color: Option<Value>,
+    /// The fill color to apply when the condition holds.
+    #[named]
+    fill_color: Option<Value>,
+) -> Dict {
+    let mut props = dict! {
+        "range" => range,
+        "operator" => operator,
+        "value" => value,
+    };
+    for (name, value) in [("font-color", font_color), ("fill-color", fill_color)] {
+        if let Some(value) = value {
+            props.insert(name.into(), value);
+        }
+    }
+    props
+}
+
+/// Creates a named data series for an Excel chart.
+#[func(since = "unreleased")]
+pub fn series(
+    /// The literal series name shown in the legend.
+    name: Str,
+    /// A single-column range on the containing worksheet.
+    values: Str,
+) -> Dict {
+    dict! {
+        "name" => name,
+        "values" => values,
     }
 }
 
-/// Creates an editable Excel chart with one data series.
+/// Creates an editable Excel chart with one or more data series.
 ///
 /// The categories and values must be single-column ranges of the same
 /// length on the containing worksheet, for example `"A2:A4"` and `"B2:B4"`.
@@ -89,8 +226,10 @@ pub fn chart(
     kind: Str,
     /// Cell range containing the category labels.
     categories: Str,
-    /// Cell range containing the series values.
-    values: Str,
+    /// A single range string or an array of 1 to 255 named series such as
+    /// `(excel.series("Revenue", "B2:B4"), excel.series("Cost", "C2:C4"))`.
+    /// Pie charts take exactly one series.
+    values: Value,
     /// The cell at the chart's top left corner.
     #[named]
     #[default("E2".into())]
@@ -149,6 +288,18 @@ macro_rules! styled_cell {
             /// Underline the cell text.
             #[named]
             underline: Option<bool>,
+            /// The font family name.
+            #[named]
+            font_name: Option<Str>,
+            /// The font size in points, given as a number.
+            #[named]
+            font_size: Option<Value>,
+            /// The border style for all sides or a dictionary of side styles.
+            #[named]
+            border: Option<Value>,
+            /// An opaque color or RGB hex string for the specified borders.
+            #[named]
+            border_color: Option<Value>,
             /// A text color or RGB hex string.
             #[named]
             font_color: Option<Value>,
@@ -161,6 +312,9 @@ macro_rules! styled_cell {
             /// Horizontal alignment.
             #[named]
             align: Option<Str>,
+            /// Vertical alignment: top, center or bottom.
+            #[named]
+            valign: Option<Str>,
             /// Wrap text within the cell.
             #[named]
             wrap: Option<bool>,
@@ -177,10 +331,15 @@ macro_rules! styled_cell {
                 ("bold", bold.map(IntoValue::into_value)),
                 ("italic", italic.map(IntoValue::into_value)),
                 ("underline", underline.map(IntoValue::into_value)),
+                ("font-name", font_name.map(IntoValue::into_value)),
+                ("font-size", font_size),
+                ("border", border),
+                ("border-color", border_color),
                 ("font-color", font_color),
                 ("fill-color", fill_color),
                 ("number-format", number_format.map(IntoValue::into_value)),
                 ("align", align.map(IntoValue::into_value)),
+                ("valign", valign.map(IntoValue::into_value)),
                 ("wrap", wrap.map(IntoValue::into_value)),
                 ("colspan", colspan.map(IntoValue::into_value)),
                 ("rowspan", rowspan.map(IntoValue::into_value)),

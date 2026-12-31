@@ -1,9 +1,13 @@
 //! Validate the workbook and serialize typed cells to `SpreadsheetML`.
+mod rules;
+mod table;
+
 use std::collections::HashSet;
 
 use rust_xlsxwriter::{
     Chart, ChartType, Color, DocProperties, ExcelDateTime, Format, FormatAlign,
-    FormatUnderline, Formula, Workbook, Worksheet, XlsxError, row_col_to_cell,
+    FormatBorder, FormatUnderline, Formula, Workbook, Worksheet, XlsxError,
+    row_col_to_cell,
 };
 use typst_library::foundations::{Array, Datetime, Dict, Value};
 
@@ -65,10 +69,22 @@ pub(crate) fn encode(sheets: &Array) -> Result<Vec<u8>> {
 #[derive(Default)]
 struct Budget {
     names: HashSet<String>,
+    table_names: HashSet<String>,
+    rules: usize,
     cells: usize,
     formats: HashSet<Format>,
+    dimensions: usize,
     charts: usize,
     points: usize,
+}
+
+// A shared array may be applied to many sheets, even when no cells are written.
+fn reserve_dimensions(budget: &mut Budget, count: usize) -> Result<()> {
+    if count > MAX_CELLS - budget.dimensions {
+        return Err(format!("workbook exceeds {MAX_CELLS} row and column settings"));
+    }
+    budget.dimensions += count;
+    Ok(())
 }
 
 fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<()> {
@@ -76,11 +92,19 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     let mut freeze_cols = 0;
     let mut filter = false;
     let mut rows = None;
+    let mut table = None;
     let mut charts = None;
-    let mut widths = Vec::new();
+    let mut dimensions = Dimensions::default();
     for (key, value) in sheet {
         match (key.as_str(), value) {
             ("name", _) => {}
+            ("validations", Value::Array(array)) => {
+                rules::validations(ws, array, &mut budget.rules)?;
+            }
+            ("conditions", Value::Array(array)) => {
+                rules::conditions(ws, array, &mut budget.rules)?;
+            }
+            ("table", Value::Dict(spec)) => table = Some(spec),
             ("rows", Value::Array(array)) => rows = Some(array),
             ("freeze-rows", Value::Int(n)) if (0..ROWS as i64).contains(n) => {
                 freeze_rows = *n as u32;
@@ -90,7 +114,53 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
             }
             ("auto-filter", Value::Bool(enabled)) => filter = *enabled,
             ("charts", Value::Array(array)) => charts = Some(array),
+            ("heights", Value::Array(array)) if array.len() <= ROWS => {
+                reserve_dimensions(budget, array.len())?;
+                for (row, height) in array.iter().enumerate() {
+                    let height = number(height)
+                        .map_err(|e| format!("invalid height at row {}: {e}", row + 1))?;
+                    // The writer rounds to whole pixels and zero pixels hides a row.
+                    if !(0.75..=409.).contains(&height) {
+                        return Err(format!(
+                            "invalid height {height} at row {}",
+                            row + 1
+                        ));
+                    }
+                    ws.set_row_height(row as u32, height).map_err(error)?;
+                    dimensions.heights.push((height * 4.0 / 3.0).round() as usize);
+                }
+            }
+            ("hidden-rows" | "hidden-columns", Value::Array(array)) => {
+                let rows = key.as_str() == "hidden-rows";
+                let limit = if rows { ROWS } else { COLS };
+                if array.len() > limit {
+                    return Err(format!("too many entries in `{key}`"));
+                }
+                reserve_dimensions(budget, array.len())?;
+                let mut seen = HashSet::new();
+                for index in array {
+                    let Value::Int(n) = index else {
+                        return Err(format!("expected integer indices in `{key}`"));
+                    };
+                    if !(1..=limit as i64).contains(n) {
+                        return Err(format!(
+                            "index {n} in `{key}` must be between 1 and {limit}"
+                        ));
+                    }
+                    if !seen.insert(*n) {
+                        return Err(format!("duplicate index {n} in `{key}`"));
+                    }
+                    if rows {
+                        dimensions.hidden_rows.insert((*n - 1) as usize);
+                        ws.set_row_hidden((*n - 1) as u32).map_err(error)?;
+                    } else {
+                        dimensions.hidden_cols.insert((*n - 1) as usize);
+                        ws.set_column_hidden((*n - 1) as u16).map_err(error)?;
+                    }
+                }
+            }
             ("widths", Value::Array(array)) if array.len() <= COLS => {
+                reserve_dimensions(budget, array.len())?;
                 for (col, width) in array.iter().enumerate() {
                     let width = number(width)?;
                     if !(0.05..=255.).contains(&width) {
@@ -100,7 +170,7 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
                     }
                     ws.set_column_width(col as u16, width).map_err(error)?;
                     // Match the default Excel font's character-to-pixel conversion.
-                    widths.push(if width < 1. {
+                    dimensions.widths.push(if width < 1. {
                         (width * 12.).round() as usize
                     } else {
                         (width * 7.).round() as usize + 5
@@ -121,7 +191,14 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
 
     let mut sources = HashSet::new();
     if let Some(charts) = charts {
-        insert_charts(ws, charts, &widths, budget, &mut sources)?;
+        insert_charts(ws, charts, &dimensions, budget, &mut sources)?;
+    }
+
+    if let Some(spec) = table {
+        if !rows.is_empty() || filter {
+            return Err("cannot combine a table with rows or auto-filter: true".into());
+        }
+        table::write(ws, spec, budget, &mut sources)?;
     }
 
     // For each column track the first row available after a spanning cell.
@@ -218,10 +295,87 @@ impl SeriesRange {
     }
 }
 
+/// The writer can interpret labels as live range references. Accept only
+/// literal text for both chart titles and series names.
+fn chart_label(label: &str, field: &str) -> Result<()> {
+    if label.trim().is_empty()
+        || label.trim_start().starts_with('=')
+        || label.contains('!')
+        || label.chars().any(char::is_control)
+        || label.encode_utf16().count() > 255
+    {
+        return Err(format!("expected a literal {field} of at most 255 characters"));
+    }
+    check_text(label)
+}
+
+fn chart_series(values: &Value) -> Result<Vec<(Option<&str>, SeriesRange)>> {
+    let entries = match values {
+        Value::Str(range) => {
+            return Ok(vec![(None, SeriesRange::parse(range.as_str())?)]);
+        }
+        Value::Array(entries) if (1..=255).contains(&entries.len()) => entries,
+        _ => return Err("expected a chart range or 1 to 255 named series".into()),
+    };
+    let mut series = Vec::with_capacity(entries.len());
+    let mut names = HashSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let invalid = || format!("expected excel.series at index {index}");
+        let Value::Dict(dict) = entry else { return Err(invalid()) };
+        let (Ok(Value::Str(name)), Ok(Value::Str(range))) =
+            (dict.get("name"), dict.get("values"))
+        else {
+            return Err(invalid());
+        };
+        if dict.len() != 2 {
+            return Err(format!("unknown property in chart series at index {index}"));
+        }
+        let name = name.as_str();
+        chart_label(name, "chart series name")?;
+        if !names.insert(name.trim().to_lowercase()) {
+            return Err(format!("duplicate chart series name `{name}`"));
+        }
+        series.push((Some(name), SeriesRange::parse(range.as_str())?));
+    }
+    Ok(series)
+}
+
+/// Match the writer's chart placement after applying custom and hidden dimensions.
+#[derive(Default)]
+struct Dimensions {
+    widths: Vec<usize>,
+    heights: Vec<usize>,
+    hidden_cols: HashSet<usize>,
+    hidden_rows: HashSet<usize>,
+}
+
+impl Dimensions {
+    fn fits(&self, row: usize, col: usize) -> bool {
+        let fits_axis = |range: std::ops::Range<usize>,
+                         sizes: &[usize],
+                         hidden: &HashSet<usize>,
+                         default: usize,
+                         pixels: usize| {
+            let mut available = 0;
+            for i in range {
+                if !hidden.contains(&i) {
+                    available += sizes.get(i).copied().unwrap_or(default);
+                    if available > pixels {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        fits_axis(col..COLS, &self.widths, &self.hidden_cols, 64, 480)
+            && fits_axis(row..ROWS, &self.heights, &self.hidden_rows, 20, 288)
+    }
+}
+
 fn insert_charts(
     ws: &mut Worksheet,
     charts: &Array,
-    widths: &[usize],
+    dimensions: &Dimensions,
     budget: &mut Budget,
     sources: &mut HashSet<(usize, usize)>,
 ) -> Result<()> {
@@ -247,7 +401,11 @@ fn insert_charts(
             other => return Err(format!("unsupported chart type `{other}`")),
         };
         let categories = SeriesRange::parse(field("categories")?)?;
-        let values = SeriesRange::parse(field("values")?)?;
+        let series =
+            chart_series(spec.get("values").map_err(|_| "missing chart values")?)?;
+        if matches!(kind, ChartType::Pie) && series.len() != 1 {
+            return Err("a pie chart requires exactly one series".into());
+        }
         let at = field("at")?;
         let title = field("title")?;
         if spec.len() != 5 {
@@ -259,44 +417,78 @@ fn insert_charts(
         }
         // Native charts occupy 480 by 288 pixels. Both drawing anchors must
         // fit inside the grid, even when the source data is far to the left.
-        let available = widths.get(col..).unwrap_or_default().iter().sum::<usize>()
-            + (COLS - col.max(widths.len())) * 64;
-        if available <= 480 || (ROWS - row) * 20 <= 288 {
+        if !dimensions.fits(row, col) {
             return Err(format!("chart at `{at}` would extend outside the worksheet"));
         }
-        let count = values.last - values.first + 1;
-        if count != categories.last - categories.first + 1 {
-            return Err("chart categories and values must have equal length".into());
-        }
-        if count > 1_000_000 - budget.points {
+        let count = categories.last - categories.first + 1;
+        if count > (1_000_000 - budget.points) / series.len() {
             return Err("workbook exceeds 1000000 chart points".into());
         }
-        budget.points += count;
-        for range in [&categories, &values] {
-            sources.extend((range.first..=range.last).map(|r| (r, range.col)));
-        }
+        budget.points += count * series.len();
+        sources.extend((categories.first..=categories.last).map(|r| (r, categories.col)));
         let mut chart = Chart::new(kind);
         if !title.is_empty() {
-            // The writer treats Sheet!A1 and formulas as live title references.
-            if title.starts_with('=')
-                || title.contains('!')
-                || title.chars().any(char::is_control)
-                || title.encode_utf16().count() > 255
-            {
-                return Err(
-                    "expected a literal chart title of at most 255 characters".into()
-                );
-            }
-            check_text(title)?;
+            chart_label(title, "chart title")?;
             chart.title().set_name(title);
         }
-        chart
-            .add_series()
-            .set_categories(categories.tuple(&name))
-            .set_values(values.tuple(&name));
+        for (label, values) in series {
+            if count != values.last - values.first + 1 {
+                return Err("chart categories and values must have equal length".into());
+            }
+            sources.extend((values.first..=values.last).map(|r| (r, values.col)));
+            let data = chart.add_series();
+            data.set_categories(categories.tuple(&name))
+                .set_values(values.tuple(&name));
+            if let Some(label) = label {
+                data.set_name(label);
+            }
+        }
         ws.insert_chart(row as u32, col as u16, &chart).map_err(error)?;
     }
     Ok(())
+}
+
+fn border_style(value: &Value) -> Result<FormatBorder> {
+    let Value::Str(style) = value else {
+        return Err("expected a border style string".into());
+    };
+    Ok(match style.as_str() {
+        "none" => FormatBorder::None,
+        "thin" => FormatBorder::Thin,
+        "medium" => FormatBorder::Medium,
+        "thick" => FormatBorder::Thick,
+        "double" => FormatBorder::Double,
+        "dashed" => FormatBorder::Dashed,
+        "dotted" => FormatBorder::Dotted,
+        "hair" => FormatBorder::Hair,
+        "medium-dashed" => FormatBorder::MediumDashed,
+        "dash-dot" => FormatBorder::DashDot,
+        "medium-dash-dot" => FormatBorder::MediumDashDot,
+        "dash-dot-dot" => FormatBorder::DashDotDot,
+        "medium-dash-dot-dot" => FormatBorder::MediumDashDotDot,
+        "slant-dash-dot" => FormatBorder::SlantDashDot,
+        _ => return Err(format!("unknown border style `{style}`")),
+    })
+}
+
+fn borders(mut format: Format, value: &Value) -> Result<Format> {
+    let Value::Dict(sides) = value else {
+        return Ok(format.set_border(border_style(value)?));
+    };
+    if sides.is_empty() {
+        return Err("expected at least one border side".into());
+    }
+    for (side, value) in sides {
+        let style = border_style(value)?;
+        format = match side.as_str() {
+            "top" => format.set_border_top(style),
+            "right" => format.set_border_right(style),
+            "bottom" => format.set_border_bottom(style),
+            "left" => format.set_border_left(style),
+            _ => return Err(format!("unknown border side `{side}`")),
+        };
+    }
+    Ok(format)
 }
 
 fn write_cell(
@@ -329,12 +521,48 @@ fn write_cell(
             }
             ("wrap", Value::Bool(true)) => format = format.set_text_wrap(),
             ("bold" | "italic" | "underline" | "wrap", Value::Bool(false)) => {}
+            ("font-name", Value::Str(name)) => {
+                if name.as_str().trim().is_empty()
+                    || name.encode_utf16().count() > 31
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(
+                        "expected a nonempty font-name of at most 31 UTF-16 code units"
+                            .into(),
+                    );
+                }
+                check_text(name.as_str())?;
+                format = format.set_font_name(name.as_str());
+            }
+            ("font-size", value) => {
+                let size =
+                    number(value).map_err(|e| format!("invalid font-size: {e}"))?;
+                if !(1.0..=409.0).contains(&size) {
+                    return Err("font-size must be between 1 and 409 points".into());
+                }
+                format = format.set_font_size(size);
+            }
+            ("border", value) => format = borders(format, value)?,
+            ("border-color", v) => {
+                if !props.contains("border") {
+                    return Err("border-color requires a border".into());
+                }
+                format = format.set_border_color(color(v)?);
+            }
             ("font-color", v) => format = format.set_font_color(color(v)?),
             ("fill-color", v) => format = format.set_background_color(color(v)?),
             ("number-format", Value::Str(s))
                 if !s.is_empty() && s.encode_utf16().count() <= 255 =>
             {
                 format = format.set_num_format(s.as_str());
+            }
+            ("valign", Value::Str(align)) => {
+                format = format.set_align(match align.as_str() {
+                    "top" => FormatAlign::Top,
+                    "center" => FormatAlign::VerticalCenter,
+                    "bottom" => FormatAlign::Bottom,
+                    _ => return Err("valign must be top, center or bottom".into()),
+                });
             }
             ("align", Value::Str(align)) => {
                 format = format.set_align(match align.as_str() {

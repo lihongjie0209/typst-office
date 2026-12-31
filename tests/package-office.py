@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 binary = Path(sys.argv[1]).resolve()
 platform = sys.argv[2]
@@ -25,14 +26,32 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copytree("tests/openxml", package / "openxml",
                     ignore=shutil.ignore_patterns("bin", "obj", ".gitignore"))
     for ext, fixtures in (("docx", ("office", "study", "math", "math-extended",
-                                    "table-header", "graphics")),
-                          ("xlsx", ("sales", "types", "charts"))):
+                                    "table-header", "graphics", "fields")),
+                          ("xlsx", ("sales", "types", "charts", "enterprise", "rules"))):
         for fixture in fixtures:
             source = Path("tests") / ext / (fixture + ".typ")
             shutil.copy2(source, package)
             target = package / (fixture + "." + ext)
             subprocess.run([binary, "compile", source, target], check=True)
             target.chmod(0o644)
+    # Add a reusable style to a real DOCX so the template demo is self-contained.
+    reference = package / "reference.docx"
+    notice = """<w:style w:type="paragraph" w:customStyle="1" w:styleId="Notice">
+        <w:name w:val="重点提示"/><w:basedOn w:val="Normal"/>
+        <w:pPr><w:shd w:val="clear" w:fill="DBF2F2"/>
+        <w:spacing w:before="160" w:after="160"/></w:pPr>
+        <w:rPr><w:b/><w:color w:val="125C64"/><w:sz w:val="26"/></w:rPr>
+        </w:style>"""
+    with zipfile.ZipFile(package / "office.docx") as base, zipfile.ZipFile(reference, "w") as out:
+        for info in base.infolist():
+            data = base.read(info)
+            if info.filename == "word/styles.xml":
+                data = data.replace(b"</w:styles>", notice.encode() + b"</w:styles>")
+            out.writestr(info, data)
+    shutil.copy2("tests/docx/templates/branded.typ", package)
+    subprocess.run([binary, "compile", "--office-strict", "branded.typ", "branded.docx"],
+                   cwd=package, check=True)
+    (package / "branded.docx").chmod(0o644)
     files = sorted(package.glob("*.docx")) + sorted(package.glob("*.xlsx"))
     subprocess.run(["dotnet", "run", "--project", "tests/openxml", "--no-build",
                     "--", *files], check=True)
@@ -40,7 +59,7 @@ with tempfile.TemporaryDirectory() as tmp:
     extracted = Path(tmp) / "unpacked"
     shutil.unpack_archive(archive, extracted)
     root = extracted / name
-    for example, ext in (("office", "docx"), ("charts", "xlsx")):
+    for example, ext in (("office", "docx"), ("branded", "docx"), ("enterprise", "xlsx")):
         subprocess.run([root / binary.name, "compile", "--office-strict",
                         example + ".typ", "check." + ext], cwd=root, check=True)
         if (root / ("check." + ext)).read_bytes() != (root / (example + "." + ext)).read_bytes():
