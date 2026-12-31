@@ -213,3 +213,42 @@ pub(super) fn conditions(
         Ok(())
     })
 }
+
+pub(super) fn styles(
+    ws: &mut Worksheet,
+    specs: &Array,
+    budget: &mut super::Budget,
+) -> Result<()> {
+    let mut count = 0;
+    apply(specs, &mut count, "style", |r, spec| {
+        let Ok(Value::Dict(props)) = spec.get("properties") else {
+            return Err("expected style properties".into());
+        };
+        if spec.len() != 2
+            || props.is_empty()
+            || ["value", "formula", "result", "colspan", "rowspan"]
+                .iter()
+                .any(|key| props.contains(key))
+        {
+            return Err("expected only formatting properties in a range style".into());
+        }
+        let width = usize::from(r.right - r.left) + 1;
+        let height = (r.bottom - r.top) as usize + 1;
+        if width > (super::MAX_CELLS - budget.cells) / height {
+            return Err("style range exceeds workbook cell budget".into());
+        }
+        let (format, _, _) = super::cell_format(props)?;
+        super::register_format(budget, &format)?;
+        budget.cells += width * height;
+        ws.set_range_format(r.top, r.left, r.bottom, r.right, &format)
+            .map_err(error)?;
+        for row in r.top..=r.bottom {
+            for col in r.left..=r.right {
+                budget
+                    .defaults
+                    .insert((row as usize, usize::from(col)), props.clone());
+            }
+        }
+        Ok(())
+    })
+}

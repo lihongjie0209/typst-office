@@ -701,9 +701,9 @@ fn visit_styled<'a>(
         visit(s, PagebreakElem::shared_weak(), outer.chain(relevant))?;
     }
 
-    finish_interrupted(s, local)?;
+    finish_interrupted(s, local, *outer)?;
     visit(s, content, outer.chain(local))?;
-    finish_interrupted(s, local)?;
+    finish_interrupted(s, local, *outer)?;
 
     // Generate a weak "boundary" pagebreak at the end. In comparison to a
     // normal weak pagebreak, the styles of this are ignored during layout, so
@@ -834,9 +834,20 @@ fn finish(s: &mut State) -> SourceResult<()> {
 }
 
 /// Finishes groupings while any active group is interrupted by the styles.
-fn finish_interrupted(s: &mut State, local: &Styles) -> SourceResult<()> {
+fn finish_interrupted(
+    s: &mut State,
+    local: &Styles,
+    outer: StyleChain,
+) -> SourceResult<()> {
     let mut last = None;
-    for elem in local.iter().filter_map(|style| style.element()) {
+    for mut elem in local.iter().filter_map(|style| style.element()) {
+        // Word's paragraph-specific settings need the same boundaries as
+        // native paragraph properties, but must not split text in PDF/HTML.
+        if elem == typst_library::docx::DocxParElem::ELEM
+            && outer.get(TargetElem::target) == Target::Docx
+        {
+            elem = ParElem::ELEM;
+        }
         if last == Some(elem) {
             continue;
         }

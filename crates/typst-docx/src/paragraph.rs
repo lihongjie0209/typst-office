@@ -1,5 +1,7 @@
 //! Paragraph formatting shared by conversion and Word serialization.
 
+use typst_library::diag::{StrResult, bail};
+use typst_library::docx::DocxParElem;
 use typst_library::foundations::StyleChain;
 use typst_library::layout::{Abs, AlignElem, FixedAlignment};
 use typst_library::model::ParElem;
@@ -10,14 +12,15 @@ use xmlwriter::XmlWriter;
 /// that named Word styles can still provide their own defaults.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ParagraphLayout {
-    gap: Option<i32>,
-    line: Option<i32>,
+    before: Option<i32>,
+    after: Option<i32>,
+    line: Option<(i32, &'static str)>,
     indent: Option<(i32, i32)>,
     pub alignment: Option<&'static str>,
 }
 
 impl ParagraphLayout {
-    pub fn new(elem: &ParElem, styles: StyleChain, consecutive: bool) -> Self {
+    pub fn new(elem: &ParElem, styles: StyleChain, consecutive: bool) -> StrResult<Self> {
         let size = styles.resolve(TextElem::size);
         let align = styles.resolve(AlignElem::alignment).x;
         let start: FixedAlignment = styles.resolve(TextElem::dir).start().into();
@@ -57,21 +60,38 @@ impl ParagraphLayout {
             .then(|| twips(elem.spacing.resolve(styles)).max(0));
         // Approximate text height by one em. Let Word expand tall lines for
         // mixed fonts, equations and inline pictures rather than clip them.
-        let line = (elem.leading.is_set() || styles.has(ParElem::leading))
-            .then(|| twips(size + elem.leading.resolve(styles)).max(1));
-        Self { gap, line, indent, alignment }
+        let line = if let Some(height) = styles.resolve(DocxParElem::line) {
+            Some((checked_twips(height, "line", 1)?, "exact"))
+        } else if elem.leading.is_set() || styles.has(ParElem::leading) {
+            Some((twips(size + elem.leading.resolve(styles)).max(1), "atLeast"))
+        } else {
+            None
+        };
+        let before = styles
+            .resolve(DocxParElem::before)
+            .map(|length| checked_twips(length, "before", 0))
+            .transpose()?
+            .or(gap);
+        let after = styles
+            .resolve(DocxParElem::after)
+            .map(|length| checked_twips(length, "after", 0))
+            .transpose()?
+            .or(gap);
+        Ok(Self { before, after, line, indent, alignment })
     }
 
     pub fn write(&self, w: &mut XmlWriter, in_list: bool) {
-        if self.gap.is_some() || self.line.is_some() {
+        if self.before.is_some() || self.after.is_some() || self.line.is_some() {
             w.start_element("w:spacing");
-            if let Some(gap) = self.gap {
-                w.write_attribute("w:before", &gap);
-                w.write_attribute("w:after", &gap);
+            if let Some(before) = self.before {
+                w.write_attribute("w:before", &before);
             }
-            if let Some(line) = self.line {
+            if let Some(after) = self.after {
+                w.write_attribute("w:after", &after);
+            }
+            if let Some((line, rule)) = self.line {
                 w.write_attribute("w:line", &line);
-                w.write_attribute("w:lineRule", "atLeast");
+                w.write_attribute("w:lineRule", rule);
             }
             w.end_element();
         }
@@ -89,6 +109,14 @@ impl ParagraphLayout {
             w.end_element();
         }
     }
+}
+
+fn checked_twips(length: Abs, name: &str, min: i32) -> StrResult<i32> {
+    let min = f64::from(min) / 20.;
+    if !(min..=1584.).contains(&length.to_pt()) {
+        bail!("docx.par {name} must be between {min}pt and 1584pt");
+    }
+    Ok(twips(length))
 }
 
 fn twips(length: Abs) -> i32 {

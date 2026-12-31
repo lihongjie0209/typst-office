@@ -14,28 +14,21 @@ pub(super) const NUM_ID: usize = 1;
 /// Only replace patterns that Word can reproduce exactly. Typst repeats
 /// the final component for deeper headings and supports arbitrary separators.
 pub(crate) fn supported(pattern: &NumberingPattern) -> bool {
-    let Some((first, system)) = pattern.pieces.first() else { return false };
-    if !first.is_empty() || !matches!(system.shorthand(), Some("1" | "一")) {
-        return false;
-    }
-    if pattern.suffix == "、" {
-        return chinese(pattern) && pattern.pieces.len() == 1;
-    }
-    matches!(pattern.suffix.as_str(), "" | ".")
-        && pattern
-            .pieces
-            .iter()
-            .skip(1)
-            .all(|(prefix, other)| other == system && matches!(prefix.as_str(), "" | "."))
-}
-
-/// Word's Chinese counting style uses 〇 for internal zeros, whereas Typst
-/// writes 零. Keep larger numbers as text when this distinction matters.
-fn chinese(pattern: &NumberingPattern) -> bool {
-    pattern
-        .pieces
-        .first()
-        .is_some_and(|(_, system)| system.shorthand() == Some("一"))
+    let Some((first, _)) = pattern.pieces.first() else { return false };
+    let affixes = (first.as_str(), pattern.suffix.as_str());
+    let supported = match affixes {
+        ("", "" | "." | ")" | "）")
+        | ("(", ")")
+        | ("（", "）")
+        | ("第", "章" | "节" | "篇" | "条" | "部分") => true,
+        ("", "、") => pattern.pieces.len() == 1,
+        _ => false,
+    };
+    supported
+        && pattern.pieces.iter().enumerate().all(|(i, (prefix, system))| {
+            (i == 0 || matches!(prefix.as_str(), "" | "."))
+                && matches!(system.shorthand(), Some("1" | "一"))
+        })
 }
 
 #[derive(Default)]
@@ -66,7 +59,8 @@ impl Headings {
             let mut next = counters.clone();
             next.resize(*level, 0);
             next[level - 1] += 1;
-            if chinese(pattern) && text.contains('零') {
+            // Word uses 〇 where Typst writes 零 for internal zeros.
+            if text.contains('零') {
                 continue;
             }
             if pattern.apply(None, &next).is_ok_and(|s| s.as_str() == text) {
@@ -82,31 +76,46 @@ impl Headings {
         self.targets.contains(&loc)
     }
 
+    /// Word retains ASCII parentheses even with REF \t. The same switch
+    /// can remove internal punctuation from a decorated multilevel number.
+    /// Keep those references as hyperlinks with the original Typst text.
+    pub fn can_reference(&self, loc: Location, text: &str) -> bool {
+        self.contains(loc)
+            && self.pattern.as_ref().is_some_and(|pattern| {
+                pattern.suffix != ")" && !(strip_affixes(pattern) && text.contains('.'))
+            })
+    }
+
     pub fn write(&self, w: &mut XmlWriter) {
         let Some(pattern) = &self.pattern else { return };
-        let format = if chinese(pattern) { "chineseCountingThousand" } else { "decimal" };
         w.start_element("w:abstractNum");
         w.write_attribute("w:abstractNumId", "2");
         val(w, "w:multiLevelType", "multilevel");
-        for level in 1..=9 {
+        let pieces =
+            pattern.pieces.iter().chain(pattern.pieces.last().into_iter().cycle());
+        for (level, (_, system)) in (1..=9).zip(pieces) {
+            let format = if system.shorthand() == Some("一") {
+                "chineseCountingThousand"
+            } else {
+                "decimal"
+            };
             w.start_element("w:lvl");
             w.write_attribute("w:ilvl", &(level - 1));
             val(w, "w:start", 1);
             val(w, "w:numFmt", format);
             val(w, "w:suff", "space");
-            // Each component renders as one character for the first nine
-            // digits. Keep the separators and trailing punctuation verbatim.
-            let digits = &[1, 2, 3, 4, 5, 6, 7, 8, 9][..level];
-            let rendered = pattern.apply(None, digits).unwrap();
+            // Rendering all ones gives one unambiguous marker per counter.
+            // Let Typst repeat the last prefix or suffix at deeper levels.
+            let rendered = pattern.apply(None, &[1; 9][..level]).unwrap();
             let mut label = String::new();
             let mut digit = b'1';
             for c in rendered.chars() {
-                if matches!(c, '.' | '、') {
-                    label.push(c);
-                } else {
+                if matches!(c, '1' | '一') {
                     label.push('%');
                     label.push(char::from(digit));
                     digit += 1;
+                } else {
+                    label.push(c);
                 }
             }
             val(w, "w:lvlText", label);
@@ -119,6 +128,10 @@ impl Headings {
         val(w, "w:abstractNumId", 2);
         w.end_element();
     }
+}
+
+fn strip_affixes(pattern: &NumberingPattern) -> bool {
+    !matches!(pattern.suffix.as_str(), "" | ".")
 }
 
 impl Body {
@@ -147,8 +160,8 @@ impl Body {
         let name = anchor(self.bookmark(dest));
         let command = if page {
             format!(r" PAGEREF {name} \h ")
-        } else if self.headings.pattern.as_ref().is_some_and(|p| p.suffix == "、") {
-            // Strip trailing Chinese punctuation from a single-level reference.
+        } else if self.headings.pattern.as_ref().is_some_and(strip_affixes) {
+            // Typst trims the outer prefix and suffix of a reference.
             format!(r" REF {name} \w \t \h ")
         } else {
             // Full context keeps ancestor numbers even for nearby headings.

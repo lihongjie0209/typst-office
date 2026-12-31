@@ -3,7 +3,7 @@ mod print;
 mod rules;
 mod table;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use rust_xlsxwriter::{
@@ -75,6 +75,8 @@ struct Budget {
     rules: usize,
     cells: usize,
     formats: HashSet<Format>,
+    // Only the current sheet's defaults. Blank cells also consume the cell budget.
+    defaults: HashMap<(usize, usize), Dict>,
     dimensions: usize,
     charts: usize,
     points: usize,
@@ -90,10 +92,12 @@ fn reserve_dimensions(budget: &mut Budget, count: usize) -> Result<()> {
 }
 
 fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<()> {
+    budget.defaults.clear();
     let mut freeze_rows = 0;
     let mut freeze_cols = 0;
     let mut filter = false;
     let mut rows = None;
+    let mut positioned = None;
     let mut table = None;
     let mut tables = None;
     let mut charts = None;
@@ -101,6 +105,7 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     for (key, value) in sheet {
         match (key.as_str(), value) {
             ("name", _) => {}
+            ("styles", Value::Array(array)) => rules::styles(ws, array, budget)?,
             ("print", Value::Dict(spec)) => print::apply(ws, spec)?,
             ("validations", Value::Array(array)) => {
                 rules::validations(ws, array, &mut budget.rules)?;
@@ -113,6 +118,9 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
                 tables = (!specs.is_empty()).then_some(specs);
             }
             ("rows", Value::Array(array)) => rows = Some(array),
+            ("cells", Value::Array(array)) => {
+                positioned = (!array.is_empty()).then_some(array);
+            }
             ("freeze-rows", Value::Int(n)) if (0..ROWS as i64).contains(n) => {
                 freeze_rows = *n as u32;
             }
@@ -214,7 +222,11 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     // Positional cells arrive in row order, so each column's occupied
     // intervals are sorted and disjoint, including vertical merges.
     let mut occupied: Vec<Vec<Range<usize>>> =
-        if tables.is_some() && !rows.is_empty() { vec![vec![]; COLS] } else { vec![] };
+        if positioned.is_some() || (tables.is_some() && !rows.is_empty()) {
+            vec![vec![]; COLS]
+        } else {
+            vec![]
+        };
 
     // For each column track the first row available after a spanning cell.
     let mut free = vec![0_usize; COLS];
@@ -259,6 +271,41 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
         }
         width = width.max(col);
     }
+    if let Some(cells) = positioned {
+        // Absolute cells may be specified in any order. Reuse the scratch
+        // slice for each span, then check the combined intervals by column.
+        free.fill(0);
+        for (index, spec) in cells.iter().enumerate() {
+            let (row, col, cell) = positioned_cell(spec)
+                .map_err(|err| format!("cell at index {index}: {err}"))?;
+            let span = write_cell(
+                ws,
+                row,
+                col,
+                cell,
+                &mut free[col..],
+                budget,
+                filter && col < width,
+            )
+            .map_err(|err| {
+                format!("{}: {err}", row_col_to_cell(row as u32, col as u16))
+            })?;
+            for column in &mut occupied[col..col + span] {
+                column.push(row..free[col]);
+            }
+            free[col..col + span].fill(0);
+            sources.remove(&(row, col));
+        }
+        for (col, ranges) in occupied.iter_mut().enumerate() {
+            ranges.sort_unstable_by_key(|range| range.start);
+            for pair in ranges.windows(2) {
+                if pair[0].end > pair[1].start {
+                    let address = row_col_to_cell(pair[1].start as u32, col as u16);
+                    return Err(format!("overlapping cells at {address}"));
+                }
+            }
+        }
+    }
     if let Some(spec) = table {
         table::write(ws, spec, budget, &mut sources, &occupied)?;
     }
@@ -285,6 +332,20 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
             .map_err(error)?;
     }
     Ok(())
+}
+
+fn positioned_cell(spec: &Value) -> Result<(usize, usize, &Value)> {
+    let Value::Dict(props) = spec else {
+        return Err("expected an excel.at dictionary".into());
+    };
+    let (Ok(Value::Str(at)), Ok(cell), 2) =
+        (props.get("at"), props.get("cell"), props.len())
+    else {
+        return Err("expected an excel.at dictionary with at and cell".into());
+    };
+    let (row, col) =
+        address(at.as_str()).map_err(|_| format!("invalid cell reference `{at}`"))?;
+    Ok((row, col, cell))
 }
 
 /// Parse a local A1 reference without allowing sheet names or formulas.
@@ -348,10 +409,25 @@ fn chart_label(label: &str, field: &str) -> Result<()> {
     check_text(label)
 }
 
-fn chart_series(values: &Value) -> Result<Vec<(Option<&str>, SeriesRange)>> {
+struct Series<'a> {
+    label: Option<&'a str>,
+    values: SeriesRange,
+    plot: Plot,
+}
+
+enum Plot {
+    Base,
+    Line { secondary: bool },
+}
+
+fn chart_series(values: &Value, column_chart: bool) -> Result<Vec<Series<'_>>> {
     let entries = match values {
         Value::Str(range) => {
-            return Ok(vec![(None, SeriesRange::parse(range.as_str())?)]);
+            return Ok(vec![Series {
+                label: None,
+                values: SeriesRange::parse(range.as_str())?,
+                plot: Plot::Base,
+            }]);
         }
         Value::Array(entries) if (1..=255).contains(&entries.len()) => entries,
         _ => return Err("expected a chart range or 1 to 255 named series".into()),
@@ -366,15 +442,48 @@ fn chart_series(values: &Value) -> Result<Vec<(Option<&str>, SeriesRange)>> {
         else {
             return Err(invalid());
         };
-        if dict.len() != 2 {
-            return Err(format!("unknown property in chart series at index {index}"));
+        let mut kind = None;
+        let mut secondary = false;
+        for (key, value) in dict {
+            match (key.as_str(), value) {
+                ("name" | "values", _) => {}
+                ("kind", Value::Str(s)) => kind = Some(s.as_str()),
+                ("secondary", Value::Bool(b)) => secondary = *b,
+                _ => {
+                    return Err(format!(
+                        "unknown or invalid property `{key}` in chart series at index {index}"
+                    ));
+                }
+            }
         }
+        let plot = match kind {
+            Some("line") if column_chart => Plot::Line { secondary },
+            Some(_) if !column_chart => {
+                return Err("only column charts support a series kind override".into());
+            }
+            None | Some("column") if !secondary => Plot::Base,
+            None | Some("column") => {
+                return Err(
+                    "secondary axis requires a line series in a column chart".into()
+                );
+            }
+            Some(other) => {
+                return Err(format!("unsupported chart series kind `{other}`"));
+            }
+        };
         let name = name.as_str();
         chart_label(name, "chart series name")?;
         if !names.insert(name.trim().to_lowercase()) {
             return Err(format!("duplicate chart series name `{name}`"));
         }
-        series.push((Some(name), SeriesRange::parse(range.as_str())?));
+        series.push(Series {
+            label: Some(name),
+            values: SeriesRange::parse(range.as_str())?,
+            plot,
+        });
+    }
+    if !series.iter().any(|s| matches!(s.plot, Plot::Base)) {
+        return Err("a column chart requires at least one column series".into());
     }
     Ok(series)
 }
@@ -440,8 +549,10 @@ fn insert_charts(
             other => return Err(format!("unsupported chart type `{other}`")),
         };
         let categories = SeriesRange::parse(field("categories")?)?;
-        let series =
-            chart_series(spec.get("values").map_err(|_| "missing chart values")?)?;
+        let series = chart_series(
+            spec.get("values").map_err(|_| "missing chart values")?,
+            matches!(kind, ChartType::Column),
+        )?;
         if matches!(kind, ChartType::Pie) && series.len() != 1 {
             return Err("a pie chart requires exactly one series".into());
         }
@@ -470,17 +581,29 @@ fn insert_charts(
             chart_label(title, "chart title")?;
             chart.title().set_name(title);
         }
-        for (label, values) in series {
+        // A combined chart has a single line layer shared by all its line
+        // series. Axis selection is independent for each line.
+        let mut lines = None;
+        for Series { label, values, plot } in series {
             if count != values.last - values.first + 1 {
                 return Err("chart categories and values must have equal length".into());
             }
             sources.extend((values.first..=values.last).map(|r| (r, values.col)));
-            let data = chart.add_series();
+            let data = match plot {
+                Plot::Base => chart.add_series(),
+                Plot::Line { secondary } => lines
+                    .get_or_insert_with(|| Chart::new(ChartType::Line))
+                    .add_series()
+                    .set_secondary_axis(secondary),
+            };
             data.set_categories(categories.tuple(&name))
                 .set_values(values.tuple(&name));
             if let Some(label) = label {
                 data.set_name(label);
             }
+        }
+        if let Some(lines) = lines {
+            chart.combine(&lines);
         }
         ws.insert_chart(row as u32, col as u16, &chart).map_err(error)?;
     }
@@ -530,19 +653,18 @@ fn borders(mut format: Format, value: &Value) -> Result<Format> {
     Ok(format)
 }
 
-fn write_cell(
-    ws: &mut Worksheet,
-    row: usize,
-    col: usize,
-    cell: &Value,
-    // Available rows for this column and those to its right.
-    free: &mut [usize],
-    budget: &mut Budget,
-    filter: bool,
-) -> Result<usize> {
-    let Value::Dict(props) = cell else {
-        return Err("expected a cell dictionary".into());
-    };
+fn register_format(budget: &mut Budget, format: &Format) -> Result<()> {
+    if !budget.formats.contains(format) {
+        budget.formats.insert(format.clone());
+        if budget.formats.len() > 64_000 {
+            return Err("workbook exceeds 64000 cell formats".into());
+        }
+    }
+
+    Ok(())
+}
+
+fn cell_format(props: &Dict) -> Result<(Format, usize, usize)> {
     let (mut colspan, mut rowspan) = (1, 1);
     let mut format = Format::new();
     for (key, value) in props {
@@ -615,6 +737,30 @@ fn write_cell(
             _ => return Err(format!("unknown or invalid cell property `{key}`")),
         }
     }
+    Ok((format, colspan, rowspan))
+}
+
+fn write_cell(
+    ws: &mut Worksheet,
+    row: usize,
+    col: usize,
+    cell: &Value,
+    // Available rows for this column and those to its right.
+    free: &mut [usize],
+    budget: &mut Budget,
+    filter: bool,
+) -> Result<usize> {
+    let Value::Dict(props) = cell else {
+        return Err("expected a cell dictionary".into());
+    };
+    let combined;
+    let props = if let Some(defaults) = budget.defaults.get(&(row, col)) {
+        combined = defaults.clone() + props.clone();
+        &combined
+    } else {
+        props
+    };
+    let (mut format, colspan, rowspan) = cell_format(props)?;
     let right = col + colspan;
     let bottom = row + rowspan;
     if right > COLS || bottom > ROWS || colspan > free.len() {
@@ -640,12 +786,7 @@ fn write_cell(
         }
         date = Some(serial);
     }
-    if !budget.formats.contains(&format) {
-        budget.formats.insert(format.clone());
-        if budget.formats.len() > 64_000 {
-            return Err("workbook exceeds 64000 cell formats".into());
-        }
-    }
+    register_format(budget, &format)?;
 
     let (r, c) = (row as u32, col as u16);
     if colspan > 1 || rowspan > 1 {

@@ -9,7 +9,9 @@ use xmlwriter::XmlWriter;
 pub(crate) struct Page {
     size: Size,
     margin: Sides<Abs>,
-    pub running: [Option<usize>; 2],
+    pub running: [Option<usize>; 6],
+    pub title_page: bool,
+    pub even_pages: bool,
 }
 
 impl Page {
@@ -30,7 +32,13 @@ impl Page {
             .map(|side| side.and_then(Smart::custom).unwrap_or(default))
             .resolve(styles)
             .relative_to(size);
-        Self { size, margin, running: [None; 2] }
+        Self {
+            size,
+            margin,
+            running: [None; 6],
+            title_page: false,
+            even_pages: false,
+        }
     }
 
     /// Word limits each page dimension and margin to 31,680 twips.
@@ -74,6 +82,10 @@ impl Page {
         w.write_attribute("w:footer", &(twips(self.margin.bottom) / 2));
         w.write_attribute("w:gutter", "0");
         w.end_element();
+        if self.title_page {
+            w.start_element("w:titlePg");
+            w.end_element();
+        }
         w.end_element();
     }
 }

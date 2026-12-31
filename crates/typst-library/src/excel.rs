@@ -13,12 +13,14 @@ pub(super) fn module() -> Module {
     scope.define_elem::<WorkbookElem>();
     scope.define_func::<sheet>();
     scope.define_func::<print>();
+    scope.define_func::<style>();
     scope.define_func::<chart>();
     scope.define_func::<series>();
     scope.define_func::<table>();
     scope.define_func::<validation>();
     scope.define_func::<condition>();
     scope.define_func::<row>();
+    scope.define_func::<at>();
     scope.define_func::<cell>();
     scope.define_func::<formula>();
     Module::new("excel", scope)
@@ -52,6 +54,11 @@ pub fn sheet(
     /// Rows in display order.
     #[variadic]
     rows: Vec<Array>,
+    /// Cells positioned with `excel.at`. Each cell and its merged area must
+    /// be separate from all positional rows, tables and other cells.
+    #[named]
+    #[default]
+    cells: Array,
     /// The number of rows to keep visible when scrolling.
     #[named]
     #[default(0)]
@@ -83,6 +90,10 @@ pub fn sheet(
     /// Page setup and print ranges created with `excel.print`.
     #[named]
     print: Option<Dict>,
+    /// Default cell styles created with `excel.style`.
+    #[named]
+    #[default]
+    styles: Array,
     /// Native charts referencing cells in this worksheet.
     #[named]
     #[default]
@@ -120,6 +131,12 @@ pub fn sheet(
         "validations" => validations,
         "conditions" => conditions,
     };
+    if !styles.is_empty() {
+        props.insert("styles".into(), Value::Array(styles));
+    }
+    if !cells.is_empty() {
+        props.insert("cells".into(), Value::Array(cells));
+    }
     if let Some(settings) = print {
         props.insert("print".into(), Value::Dict(settings));
     }
@@ -160,6 +177,18 @@ pub fn table(
         "name" => name.ok_or("missing table name")?,
         "at" => at,
     })
+}
+
+/// Set default formatting for a local cell or rectangular range.
+/// The last matching range wins. Explicit cell properties override defaults.
+#[func(since = "unreleased")]
+pub fn style(
+    /// A local address or range such as `"A2:C8"`.
+    range: Str,
+    /// Formatting properties accepted by `excel.cell`, without a value or spans.
+    properties: Dict,
+) -> Dict {
+    dict! { "range" => range, "properties" => properties }
 }
 
 /// Configures page setup for a worksheet.
@@ -279,11 +308,26 @@ pub fn series(
     name: Str,
     /// A single-column range on the containing worksheet.
     values: Str,
+    /// On a column chart, use `"line"` to overlay a line on the columns.
+    /// At least one series must remain a column.
+    #[named]
+    kind: Option<Str>,
+    /// Plot this line against a separate value axis on the right.
+    #[named]
+    #[default(false)]
+    secondary: bool,
 ) -> Dict {
-    dict! {
+    let mut props = dict! {
         "name" => name,
         "values" => values,
+    };
+    if let Some(kind) = kind {
+        props.insert("kind".into(), Value::Str(kind));
     }
+    if secondary {
+        props.insert("secondary".into(), Value::Bool(true));
+    }
+    props
 }
 
 /// Creates an editable Excel chart with one or more data series.
@@ -326,13 +370,28 @@ pub fn row(
     #[variadic]
     cells: Vec<Value>,
 ) -> Array {
-    cells
-        .into_iter()
-        .map(|v| match v {
-            Value::Dict(_) => v,
-            _ => Value::Dict(dict! { "value" => v }),
-        })
-        .collect()
+    cells.into_iter().map(as_cell).collect()
+}
+
+/// Places a cell at a fixed address without inserting any padding cells.
+#[func(since = "unreleased")]
+pub fn at(
+    /// The top left cell in local A1 notation, for example `"D3"`.
+    position: Str,
+    /// A plain value, styled cell or formula, just as in `excel.row`.
+    value: Value,
+) -> Dict {
+    dict! {
+        "at" => position,
+        "cell" => as_cell(value),
+    }
+}
+
+fn as_cell(value: Value) -> Value {
+    match value {
+        Value::Dict(_) => value,
+        _ => Value::Dict(dict! { "value" => value }),
+    }
 }
 
 // Share the style arguments and their reflection metadata across both

@@ -60,6 +60,12 @@ fn package(
     part("word/styles.xml", styles)?;
     // Word assumes a legacy layout engine when this setting is absent.
     let mut settings = xml("w:settings", WORD);
+    if nodes
+        .iter()
+        .any(|node| matches!(node, Node::Page(s) if s.page.even_pages))
+    {
+        empty(&mut settings, "w:evenAndOddHeaders");
+    }
     settings.start_element("w:compat");
     settings.start_element("w:compatSetting");
     settings.write_attribute("w:name", "compatibilityMode");
@@ -474,7 +480,7 @@ impl Body {
                     run(&mut self.doc, &format!("{text} "), &RunStyle::default(), false);
                 }
                 Node::Reference { dest, page, text, style }
-                    if *page || self.headings.contains(*dest) =>
+                    if *page || self.headings.can_reference(*dest, text) =>
                 {
                     self.paragraph(None, depth, number);
                     self.reference(*dest, *page, text, style);

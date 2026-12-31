@@ -132,3 +132,43 @@ Use `print: setup` on each relevant sheet. The print area is sheet-local.
 Paper options are a3, a4, a5, letter, legal and tabloid. Choose portrait or
 landscape. A zero page count allows as many pages as needed. For fixed
 scaling, replace both fit settings with `scale:` from 10 to 400 percent.
+
+## Positioned cells, range defaults and combination charts
+
+```typ
+#let highlight = (bold: true, fill-color: rgb("#e4f2f0"))
+#excel.workbook(excel.sheet(
+  "Sales",
+  excel.row("Area", "Revenue", "Rate"),
+  excel.row("East", 120, 0.4),
+  excel.row("South", 150, 0.47),
+  cells: (
+    excel.at("A5", "Total"),
+    excel.at("B5", excel.formula("SUM(B2:B3)", result: 270)),
+  ),
+  styles: (
+    excel.style("A1:C1", highlight),
+    excel.style("A5:B5", highlight),
+    excel.style("C2:C3", (number-format: "0.0%",)),
+  ),
+  charts: (excel.chart("column", "A2:A3", (
+    excel.series("Revenue", "B2:B3"),
+    excel.series("Rate", "C2:C3", kind: "line", secondary: true),
+  ), at: "E2"),),
+))
+```
+
+Use local A1 addresses in any order. Positioned cells accept the same data
+as rows, including merged cells. Their footprints must be disjoint from
+rows, other positioned cells and tables. Sheet-level filters cover rows.
+An explicit blank occupies space. Formatting alone does not.
+
+The last matching style supplies default properties. Cell properties
+override individual defaults. A merge takes its style from its anchor.
+Styles also format blank cells, so each addressed cell consumes part of
+the workbook's two-million-cell budget in addition to actual writes.
+Native table headers and totals use Excel's own table formatting.
+
+Keep at least one column series. Line series share the primary axis unless
+`secondary: true` is set. See `tests/office-code/dashboard.typ` for a report
+that computes the ranges from a variable number of data records.

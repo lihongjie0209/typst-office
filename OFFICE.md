@@ -10,6 +10,8 @@ Windows use `./typst.exe`. Office and .NET are optional for compilation.
 ./typst compile --office-strict review.typ report.docx
 ./typst compile review.typ report.pdf
 ./typst compile --office-strict ledger.typ accounts.xlsx
+./typst compile --office-strict dashboard.typ metrics.xlsx
+./typst compile --office-strict sections.typ chapters.docx
 ./typst compile --office-strict sales.typ sales-report.xlsx
 ./typst compile --office-strict charts.typ dashboard.xlsx
 ./typst compile --office-strict branded.typ summary.docx
@@ -29,6 +31,11 @@ The report uses Chinese heading numbers, explicit indentation and spacing.
 The workbook places two native tables under a merged title and repeats the
 first three rows on printed pages. Use the workbook for editing and the PDF
 when the printed page layout must remain fixed.
+
+For a second view of the same data, compile `dashboard.typ`. It places
+totals by address, shares styles across ranges and plots sales and gross
+margin on separate axes. The standalone `sections.typ` shows first and
+even page headers, fixed line spacing and native chapter numbering.
 
 ## Compatibility
 

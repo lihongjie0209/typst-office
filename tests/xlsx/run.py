@@ -25,6 +25,15 @@ TABLE_FUNCTION = """#let report(name, anchor) = excel.table(
   columns: ((key: "region"), (key: "amount", title: "Revenue", total: "sum")),
 )
 """
+COMBO = """#excel.workbook(excel.sheet("Sales",
+  excel.row("Region", "Amount", "Cost"),
+  excel.row("East", 40, 15),
+  excel.row("West", 30, 10),
+  charts: (excel.chart("column", "A2:A3", (
+    excel.series("Amount", "B2:B3"),
+    excel.series("Cost", "C2:C3", kind: "line", secondary: true),
+  ), at: "E2"),),
+))"""
 
 
 def cli(*args, source=None, error=None, cwd=None):
@@ -299,6 +308,115 @@ class XlsxTests(unittest.TestCase):
         formats["2"] = "0.00"  # Built-in Excel number format.
         for ref in ["B2", "B3"]:
             self.assertEqual(formats[book.style(cells[ref]).get("numFmtId")], "0.00")
+
+    def test_addressed_cells_mix_with_rows_tables_and_merges(self):
+        src = TABLE_FUNCTION + """#excel.workbook(excel.sheet("Layout",
+  excel.row("Budget"),
+  cells: (
+    excel.at("D3", excel.cell("Title", colspan: 2, rowspan: 2, align: "center")),
+    excel.at("A5", 42),
+    excel.at("$C$1", excel.formula("A5+2", result: 44)),
+    excel.at("D6", "=1+1"),
+  ),
+  tables: (report("Sales", "B3"),),
+))"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        cells = book.cells("Layout")
+        self.assertEqual(book.string(cells["A1"]), "Budget")
+        self.assertEqual(book.string(cells["D3"]), "Title")
+        self.assertEqual(book.string(cells["C3"]), "Revenue")
+        self.assertEqual(float(cells["A5"].findtext(X + "v")), 42)
+        self.assertEqual(cells["C1"].findtext(X + "f"), "A5+2")
+        self.assertEqual(float(cells["C1"].findtext(X + "v")), 44)
+        self.assertEqual(book.string(cells["D6"]), "=1+1")
+        self.assertIsNone(cells["D6"].find(X + "f"))
+        merged, = book.sheets["Layout"].iter(X + "mergeCell")
+        self.assertEqual(merged.get("ref"), "D3:E4")
+        self.assertEqual(book.style(cells["D3"]).find(X + "alignment").get("horizontal"), "center")
+
+    def test_addressed_cell_conflicts_and_bounds(self):
+        for args, error in [
+            ('cells: (excel.at("A1", 1), excel.at("$A$1", 2))', "overlap"),
+            ('excel.row(1), cells: (excel.at("A1", 2),)', "overlap"),
+            ('cells: (excel.at("C3", 1), excel.at("B2", excel.cell(2, colspan: 2, rowspan: 2)))',
+             "overlap"),
+            ('tables: (report("Sales", "B3"),), cells: (excel.at("C5", 1),)', "overlap"),
+            ('cells: (excel.at("A0", 1),)', "invalid cell reference"),
+            ('cells: (excel.at("B2:D4", 1),)', "invalid cell reference"),
+            ('cells: (excel.at("XFD1", excel.cell(1, colspan: 2)),)', "bounds"),
+            ('cells: (excel.at("A1048576", excel.cell(1, rowspan: 2)),)', "bounds"),
+        ]:
+            with self.subTest(args=args):
+                self.reject(TABLE_FUNCTION + f'#excel.workbook(excel.sheet("T", {args}))', error)
+
+    def test_range_defaults_and_cell_overrides(self):
+        src = """#let base = (bold: true, fill-color: rgb("#17566b"))
+#excel.workbook(
+  excel.sheet("One", styles: (
+    excel.style("A1:C2", base),
+    excel.style("C2", (italic: true,)),
+  ), excel.row(1, excel.cell(2, bold: false)),
+  cells: (excel.at("A2", excel.formula("A1+B1", result: 3)),)),
+  excel.sheet("Two", excel.row(1)),
+)"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        cells = book.cells("One")
+        def font(ref):
+            return book.styles.find(X + "fonts")[int(book.style(cells[ref]).get("fontId"))]
+        self.assertIsNotNone(font("A1").find(X + "b"))
+        self.assertIsNone(font("B1").find(X + "b"))
+        self.assertIsNotNone(font("C2").find(X + "i"))
+        self.assertIsNone(font("C2").find(X + "b"))
+        self.assertEqual(book.style(cells["B1"]).get("fillId"), book.style(cells["A1"]).get("fillId"))
+        self.assertEqual(cells["A2"].findtext(X + "f"), "A1+B1")
+        self.assertEqual(cells["A1"].get("s"), cells["A2"].get("s"))
+        self.assertEqual(cells["A1"].get("s"), cells["B2"].get("s"))
+        self.assertEqual(book.cells("Two")["A1"].get("s", "0"), "0")
+
+    def test_invalid_range_styles(self):
+        for spec, error in [
+            ('"B2:A1", (bold: true,)', "range"),
+            ('"A1:XFD1048576", (bold: true,)', "budget"),
+            ('"A1", (colspan: 2,)', "formatting"),
+            ('"A1", (formula: "SUM(B2:B5)",)', "formatting"),
+            ('"B2", (font-size: 0,)', "font-size"),
+        ]:
+            with self.subTest(spec=spec):
+                self.reject(f'#excel.workbook(excel.sheet("T", styles: (excel.style({spec}),)))', error)
+
+    def test_native_column_line_combo_and_axes(self):
+        c = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+        for secondary in [True, False]:
+            with self.subTest(secondary=secondary):
+                src = COMBO.replace("secondary: true", f"secondary: {str(secondary).lower()}")
+                book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+                link, = book.sheets["Sales"].iter(X + "drawing")
+                path = book.related("xl/worksheets/sheet1.xml", link, "drawing")
+                link, = book.parts[path].iter(c + "chart")
+                part = book.parts[book.related(path, link, "chart")]
+                plot = part.find(f".//{c}plotArea")
+                axes = {a.find(c + "axId").get("val") for a in plot.findall(c + "valAx")}
+                self.assertEqual(len(axes), 2 if secondary else 1)
+                used = set()
+                for kind, col in [("barChart", "B"), ("lineChart", "C")]:
+                    shape, = [s for s in plot.findall(c + kind) if s.find(c + "ser") is not None]
+                    ids = {a.get("val") for a in shape.findall(c + "axId")}
+                    self.assertEqual(len(ids & axes), 1)
+                    used.update(ids & axes)
+                    series, = shape.findall(c + "ser")
+                    self.assertEqual(series.findtext(f"{c}val//{c}f"), f"Sales!${col}$2:${col}$3")
+                self.assertEqual(used, axes)
+
+    def test_invalid_combo_series(self):
+        for original, replacement in [
+            ('kind: "line"', 'kind: "pie"'),
+            ('kind: "line", ', ''),
+            ('"B2:B3"', '"B2:B3", kind: "line"'),
+            ('chart("column"', 'chart("bar"'),
+        ]:
+            with self.subTest(replacement=replacement):
+                self.assertIn(original, COMBO)
+                self.reject(COMBO.replace(original, replacement))
 
     def test_multiple_positioned_tables(self):
         src = TABLE_FUNCTION + """#excel.workbook(

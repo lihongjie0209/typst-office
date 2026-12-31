@@ -7,7 +7,7 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review') {
+    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections') {
         $path = Join-Path $Directory "$name.docx"
         $doc = $word.Documents.Open($path, $false, $true, $false)
         try {
@@ -28,6 +28,22 @@ try {
                 $doc.TablesOfContents.Item(1).Update()
                 if ($doc.TablesOfContents.Item(1).Range.Paragraphs.Count -lt 2) {
                     throw 'Table of contents update failed'
+                }
+            }
+            if ($name -eq 'sections') {
+                $first = $doc.Sections.Item(1)
+                $format = $doc.Paragraphs.Item(2).Format
+                $label = $doc.Paragraphs.Item(1).Range.ListFormat.ListString
+                $null = $doc.Fields.Update()
+                if ($doc.Sections.Count -ne 2 -or $pages -ne 3 -or
+                    !$first.PageSetup.DifferentFirstPageHeaderFooter -or
+                    !$first.PageSetup.OddAndEvenPagesHeaderFooter -or
+                    $first.Headers.Item(2).Range.Text.Trim().Length -ne 5 -or
+                    $first.Headers.Item(3).Range.Text.Trim().Length -ne 3 -or
+                    $format.SpaceBefore -ne 4 -or $format.SpaceAfter -ne 8 -or
+                    $format.LineSpacingRule -ne 4 -or $format.LineSpacing -ne 24 -or
+                    $label -ne ([string][char]0x7b2c + '1' + [char]0x7ae0)) {
+                    throw "Section or paragraph mismatch, label $label, pages $pages"
                 }
             }
             if ($name -eq 'review') {
@@ -183,5 +199,20 @@ try {
             $page.PrintArea -ne '$A$1:$E$6' -or $page.PrintTitleRows -ne '$1:$3' -or
             $page.FitToPagesWide -ne 1) { throw 'Table layout or print settings failed' }
         [ordered]@{file='ledger';tables=2;area=$page.PrintArea;repeat=$page.PrintTitleRows} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'dashboard.xlsx'),0,$true)
+    try {
+        $sheet = $book.Worksheets.Item(1)
+        $chart = $sheet.ChartObjects(1).Chart
+        $sheet.Range('B4').Value2 = 180.0
+        $excel.CalculateFull()
+        $rate = $chart.SeriesCollection(2).Values
+        if ($chart.SeriesCollection().Count -ne 2 -or $chart.SeriesCollection(1).ChartType -ne 51 -or
+            $chart.SeriesCollection(2).ChartType -ne 4 -or $chart.SeriesCollection(2).AxisGroup -ne 2 -or
+            !$sheet.Range('B6').Font.Bold -or $sheet.Range('B6').Value2 -ne 330 -or
+            [math]::Abs($rate.GetValue($rate.GetLowerBound(0)) - 0.6) -gt 0.00001) {
+            throw 'Combination chart or styled totals did not follow edits'
+        }
+        [ordered]@{file='dashboard';axes=2;updated=330;margin=0.6} | ConvertTo-Json -Compress
     } finally { $book.Close($false) }
 } finally { $excel.Quit() }

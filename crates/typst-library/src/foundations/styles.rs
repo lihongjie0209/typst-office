@@ -1057,10 +1057,12 @@ impl NativeRuleMap {
             rules.register(target, crate::foundations::CONTEXT_RULE);
             if target != Target::Docx {
                 rules.register(target, empty::<crate::docx::TemplateElem>());
+                rules.register(target, empty::<crate::docx::SectionElem>());
                 rules.register::<crate::docx::StyleElem>(target, |elem, _, _| {
                     Ok(elem.body.clone())
                 });
             }
+            rules.register(target, crate::docx::PAR_RULE);
             if target != Target::Xlsx {
                 rules.register(target, crate::excel::WORKBOOK_UNSUPPORTED_RULE);
             }

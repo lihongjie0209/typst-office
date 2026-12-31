@@ -3,7 +3,7 @@
 use comemo::Track;
 use typst_library::World;
 use typst_library::diag::{At, SourceResult, bail, warning};
-use typst_library::docx::{StyleElem, TemplateElem};
+use typst_library::docx::{SectionElem, StyleElem, TemplateElem};
 use typst_library::engine::Engine;
 use typst_library::format::DocumentFormatOptions;
 use typst_library::foundations::{Content, Context, NativeElement, Smart, StyleChain};
@@ -101,8 +101,16 @@ impl Converter<'_, '_> {
         )?;
         self.engine.route.increase();
         let mut out = vec![];
-        let mut sections = crate::encode::running::Sections::default();
+        let mut sections =
+            crate::encode::running::Sections::new(if root { &children } else { &[] });
         let result = children.into_iter().try_for_each(|(child, styles)| {
+            if let Some(section) = child.to_packed::<SectionElem>() {
+                if !root {
+                    bail!(child.span(), "use docx.section at the document root");
+                }
+                sections.configure(section, styles);
+                return Ok(());
+            }
             if let Some(template) = child.to_packed::<TemplateElem>() {
                 if !root || self.requests.source.is_some() {
                     bail!(child.span(), "use docx.template once at the document root");
@@ -118,6 +126,13 @@ impl Converter<'_, '_> {
                 && let Some(section) =
                     sections.start(self.engine, styles, child.span())?
             {
+                // A Word next-page section break already advances the page.
+                if let Some(index) = out.iter().rposition(|n| !matches!(n, Node::Tag(_)))
+                    && matches!(out[index], Node::Pagebreak)
+                    && out[..index].iter().any(|n| matches!(n, Node::Page(_)))
+                {
+                    out.remove(index);
+                }
                 out.push(section);
             }
             self.handle(child, styles, format, &mut out)
@@ -268,11 +283,10 @@ impl Converter<'_, '_> {
                 matches!(previous, Some(Node::Paragraph { layout: Some(_), .. }));
             let mut paragraph = self.paragraph(&elem.body, styles, None, format)?;
             if let Node::Paragraph { layout, .. } = &mut paragraph {
-                *layout = Some(crate::paragraph::ParagraphLayout::new(
-                    elem,
-                    styles,
-                    consecutive,
-                ));
+                *layout = Some(
+                    crate::paragraph::ParagraphLayout::new(elem, styles, consecutive)
+                        .at(span)?,
+                );
             }
             out.push(paragraph);
         } else if let Some(elem) = child.to_packed::<HeadingElem>() {

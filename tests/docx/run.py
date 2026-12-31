@@ -242,6 +242,15 @@ class DocxTests(unittest.TestCase):
         self.assertIn("Section 2.1", text(doc).replace("\u00a0", " "))
         self.assertIn("Section 1.1", text(doc).replace("\u00a0", " "))
 
+    def heading_level(self, numbering, p, level):
+        props = p.find(f"{W}pPr/{W}numPr")
+        self.assertEqual(props.find(W + "ilvl").get(W + "val"), str(level))
+        num_id = props.find(W + "numId").get(W + "val")
+        num = numbering.find(f"{W}num[@{W}numId='{num_id}']")
+        abstract = num.find(W + "abstractNumId").get(W + "val")
+        definition = numbering.find(f"{W}abstractNum[@{W}abstractNumId='{abstract}']")
+        return definition.find(f"{W}lvl[@{W}ilvl='{level}']")
+
     def test_chinese_numbering_keeps_titles_and_references_editable(self):
         parts = self.export("""#set heading(numbering: "一.一")
 = 概况
@@ -252,16 +261,82 @@ See @progress.""")
         headings = [p for p in doc.iter(W + "p") if p.find(f"{W}pPr/{W}numPr") is not None]
         self.assertEqual([text(p) for p in headings], ["概况", "进展"])
         for level, p in enumerate(headings):
-            props = p.find(f"{W}pPr/{W}numPr")
-            self.assertEqual(props.find(W + "ilvl").get(W + "val"), str(level))
-            num_id = props.find(W + "numId").get(W + "val")
-            num = numbering.find(f"{W}num[@{W}numId='{num_id}']")
-            abstract = num.find(W + "abstractNumId").get(W + "val")
-            definition = numbering.find(f"{W}abstractNum[@{W}abstractNumId='{abstract}']")
-            lvl = definition.find(f"{W}lvl[@{W}ilvl='{level}']")
+            lvl = self.heading_level(numbering, p, level)
             self.assertEqual(lvl.find(W + "numFmt").get(W + "val"), "chineseCountingThousand")
             self.assertEqual(lvl.find(W + "lvlText").get(W + "val"), ["%1", "%1.%2"][level])
         self.assertIn("REF", field_names(doc))
+
+    def test_prefixed_and_parenthesized_heading_fields(self):
+        for pattern, fmt, label in [
+            ("第1章", "decimal", "第%1章"),
+            ("第一章", "chineseCountingThousand", "第%1章"),
+            ("(1)", "decimal", "(%1)"),
+            ("（一）", "chineseCountingThousand", "（%1）"),
+        ]:
+            with self.subTest(pattern=pattern):
+                parts = self.export(f'#set heading(numbering: "{pattern}")\n'
+                                    '= Scope <scope>\nSee @scope.')
+                doc = parts["word/document.xml"]
+                title, = [p for p in doc.iter(W + "p") if p.find(f"{W}pPr/{W}numPr") is not None]
+                self.assertEqual(text(title), "Scope")
+                level = self.heading_level(parts["word/numbering.xml"], title, 0)
+                self.assertEqual(level.find(W + "numFmt").get(W + "val"), fmt)
+                self.assertEqual(level.find(W + "lvlText").get(W + "val"), label)
+                if pattern == "(1)":
+                    # Word retains ASCII parentheses even when REF uses the strip switch.
+                    self.assertNotIn("REF", field_names(doc))
+                    self.assertIsNotNone(doc.find(f".//{W}hyperlink"))
+                    continue
+                ref, = [f.text.split() for f in doc.iter(W + "instrText")
+                        if f.text.split()[0] == "REF"]
+                self.assertIn(r"\w", ref)
+                self.assertIn(r"\t", ref)
+
+    def test_mixed_chinese_and_decimal_heading_levels(self):
+        parts = self.export("""#set heading(numbering: "一.1")
+= Scope
+== Details <details>
+See @details.""")
+        doc = parts["word/document.xml"]
+        titles = [p for p in doc.iter(W + "p") if p.find(f"{W}pPr/{W}numPr") is not None]
+        self.assertEqual([text(p) for p in titles], ["Scope", "Details"])
+        for depth, title in enumerate(titles):
+            level = self.heading_level(parts["word/numbering.xml"], title, depth)
+            self.assertEqual(level.find(W + "numFmt").get(W + "val"),
+                             ["chineseCountingThousand", "decimal"][depth])
+            self.assertEqual(level.find(W + "lvlText").get(W + "val"), ["%1", "%1.%2"][depth])
+        self.assertIn("REF", field_names(doc))
+        self.assertIn("一.1", text(doc))
+
+    def test_unsupported_numbering_stays_literal(self):
+        doc = self.export('#set heading(numbering: "1.A")\n= Scope\n== Details')["word/document.xml"]
+        self.assertIsNone(doc.find(f".//{W}numPr"))
+        self.assertIn("1.A", text(doc))
+
+    def test_explicit_docx_spacing_is_scoped(self):
+        src = """#set text(size: 12pt)
+#set par(leading: 3pt, spacing: 5pt)
+#docx.par(line: 28pt, before: 4pt, after: 6pt)[First
+
+Second]
+
+Ordinary"""
+        doc = self.export(src)["word/document.xml"]
+        paragraphs = {text(p): p.find(f"{W}pPr/{W}spacing") for p in doc.iter(W + "p") if text(p)}
+        for name in ["First", "Second", "Ordinary"]:
+            expected = (("atLeast", "300", "100", "100") if name == "Ordinary"
+                        else ("exact", "560", "80", "120"))
+            self.assertEqual(tuple(paragraphs[name].get(W + k)
+                                   for k in ("lineRule", "line", "before", "after")), expected)
+        pdf = self.cli("compile", "-f", "pdf", "-", "-", source=src)
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+
+    def test_invalid_docx_spacing(self):
+        for args in ("line: 0pt", "line: -1pt", "before: -1pt", "after: -1pt", "line: 1585pt"):
+            with self.subTest(args=args):
+                data = self.cli("compile", "-f", "docx", "-", "-",
+                                source=f"#docx.par({args})[Body]", error="docx.par")
+                self.assertEqual(data, b"")
 
     def test_paragraph_indentation_and_spacing(self):
         doc = self.export("""#set text(size: 12pt)
@@ -705,6 +780,40 @@ Next paragraph."""
         self.assertNotIn("项目报告", text(doc))
         self.assertEqual(list(field_names(footer)), ["PAGE", "NUMPAGES"])
         self.assertIn("/", text(footer))
+
+    def test_first_and_even_page_running_content(self):
+        parts = self.export("""#set page(header: [Odd], numbering: "1 / 1")
+#docx.section(first-header: [Cover], even-header: [Even],
+              first-footer: [Cover foot], even-footer: [Even foot])
+Body""")
+        doc = parts["word/document.xml"]
+        section, = doc.iter(W + "sectPr")
+        self.assertIsNotNone(section.find(W + "titlePg"))
+        self.assertIsNotNone(parts["word/settings.xml"].find(W + "evenAndOddHeaders"))
+        for kind in ["header", "footer"]:
+            refs = {r.get(W + "type"): self.part(parts, kind, r.get(R + "id"))
+                    for r in section.findall(W + kind + "Reference")}
+            self.assertEqual(set(refs), {"first", "even", "default"})
+            suffix = " foot" if kind == "footer" else ""
+            self.assertEqual(text(refs["first"]), "Cover" + suffix)
+            self.assertEqual(text(refs["even"]), "Even" + suffix)
+            if kind == "header":
+                self.assertEqual(text(refs["default"]), "Odd")
+            else:
+                self.assertEqual(list(field_names(refs["default"])), ["PAGE", "NUMPAGES"])
+        self.assertEqual(text(doc), "Body")
+
+    def test_reset_section_does_not_inherit_even_header(self):
+        parts = self.export("""#set page(header: [Standard])
+#docx.section(first-header: [Cover], even-header: [Even])
+One
+#docx.section()
+Two""")
+        sections = list(parts["word/document.xml"].iter(W + "sectPr"))
+        self.assertEqual(len(sections), 2)
+        self.assertIsNone(sections[1].find(W + "titlePg"))
+        even, = sections[1].findall(f"{W}headerReference[@{W}type='even']")
+        self.assertEqual(text(self.part(parts, "header", even.get(R + "id"))), "Standard")
 
     def test_changing_running_contents_starts_a_section(self):
         src = '''#set page(header: [First header], footer: [First footer])

@@ -1,12 +1,14 @@
 //! Per-section running text. Word paginates the document, so the two counter
 //! slots of a page numbering pattern must remain live Word fields.
 use typst_library::diag::{SourceResult, warning};
+use typst_library::docx::SectionElem;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
-    Content, Resolve, SequenceElem, Smart, StyleChain, StyledElem,
+    Content, Packed, Resolve, SequenceElem, Smart, StyleChain, StyledElem,
 };
 use typst_library::layout::{AlignElem, FixedAlignment, OuterVAlignment, PageElem};
 use typst_library::model::{EmphElem, Numbering, ParbreakElem, StrongElem};
+use typst_library::routines::Pair;
 use typst_library::text::{LinebreakElem, SpaceElem, TextElem};
 use typst_library::visualize::Paint;
 use typst_syntax::Span;
@@ -15,28 +17,57 @@ use xmlwriter::XmlWriter;
 use super::{WORD, run, val, xml};
 use crate::{Node, RunStyle, page::Page};
 
+// Each pair has a header followed by a footer. Relationship IDs are
+// allocated per kind, independently of the variant.
 const KINDS: [&str; 2] = ["header", "footer"];
+const VARIANTS: [&str; 3] = ["default", "first", "even"];
 
 #[derive(Clone, Debug)]
 pub(crate) struct Section {
     pub page: Page,
-    parts: [Option<String>; 2],
+    parts: [Option<String>; 6],
 }
 
 /// The effective settings, independent of the Word relationship IDs.
 #[derive(Clone, Debug, PartialEq)]
 enum Source {
+    Blank,
     Text(Content),
     Number(Numbering, FixedAlignment),
 }
 
 #[derive(Default)]
 pub(crate) struct Sections {
-    previous: Option<(Page, [Option<Source>; 2])>,
+    previous: Option<(Page, [Option<Source>; 6])>,
     ids: [usize; 2],
+    overrides: [Smart<Option<Content>>; 4],
+    explicit: bool,
+    even_pages: bool,
 }
 
 impl Sections {
+    pub fn new(children: &[Pair<'_>]) -> Self {
+        // Word's even-page setting applies to the entire document. Earlier
+        // sections must also include their regular content on even pages.
+        let even_pages = children.iter().any(|&(child, styles)| {
+            child.to_packed::<SectionElem>().is_some_and(|section| {
+                section.even_header.get_ref(styles).is_custom()
+                    || section.even_footer.get_ref(styles).is_custom()
+            })
+        });
+        Self { even_pages, ..Self::default() }
+    }
+
+    pub fn configure(&mut self, section: &Packed<SectionElem>, styles: StyleChain) {
+        self.overrides = [
+            section.first_header.get_cloned(styles),
+            section.first_footer.get_cloned(styles),
+            section.even_header.get_cloned(styles),
+            section.even_footer.get_cloned(styles),
+        ];
+        self.explicit = true;
+    }
+
     pub fn start(
         &mut self,
         engine: &mut Engine,
@@ -55,37 +86,59 @@ impl Sections {
             }
             Smart::Auto => None,
         };
-        let sources = [
+        let regular = [
             source(styles.get_ref(PageElem::header), true),
             source(styles.get_ref(PageElem::footer), false),
         ];
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|(p, s)| *p == page && *s == sources)
+        page.title_page = self.overrides[..2].iter().any(Smart::is_custom);
+        page.even_pages = self.even_pages;
+        let sources = std::array::from_fn(|i| {
+            if i < 2 {
+                return regular[i].clone();
+            }
+            if (i < 4 && !page.title_page) || (i >= 4 && !page.even_pages) {
+                return None;
+            }
+            Some(match &self.overrides[i - 2] {
+                Smart::Custom(Some(body)) => Source::Text(body.clone()),
+                Smart::Custom(None) => Source::Blank,
+                Smart::Auto => regular[i % 2].clone().unwrap_or(Source::Blank),
+            })
+        });
+        let mut previous = self.previous.as_ref().map(|(p, _)| *p);
+        if let Some(p) = &mut previous {
+            p.running = [None; 6];
+        }
+        if !self.explicit
+            && previous == Some(page)
+            && self.previous.as_ref().is_some_and(|(_, s)| *s == sources)
         {
             return Ok(None);
         }
-
+        self.explicit = false;
         page.validate(span)?;
 
         // Omitting a reference inherits the previous section's running text.
         // Emit an explicit empty part when clearing a previous header/footer.
         let parts = std::array::from_fn(|i| {
-            let before = self.previous.as_ref().and_then(|(_, s)| s[i].as_ref());
-            let after = sources[i].as_ref();
-            if before == after {
-                if self.ids[i] > 0 {
-                    page.running[i] = Some(self.ids[i]);
-                }
+            if (2..4).contains(&i) && !page.title_page {
                 return None;
             }
-            self.ids[i] += 1;
-            page.running[i] = Some(self.ids[i]);
-            Some(render(engine, span, i, after))
+            let after = sources[i].as_ref();
+            if let Some((last, old)) = &self.previous {
+                if old[i].as_ref() == after {
+                    page.running[i] = last.running[i];
+                    return None;
+                }
+            } else if after.is_none() {
+                return None;
+            }
+            let kind = i % 2;
+            self.ids[kind] += 1;
+            page.running[i] = Some(self.ids[kind]);
+            Some(render(engine, span, kind, after))
         });
         let output = Section { page, parts };
-        page.running = [None; 2];
         self.previous = Some((page, sources));
         Ok(Some(Node::Page(Box::new(output))))
     }
@@ -102,23 +155,23 @@ pub(crate) fn parts(
         })
         .flat_map(|section| {
             section.parts.iter().enumerate().filter_map(move |(i, part)| {
-                let kind = KINDS[i];
+                let kind = KINDS[i % 2];
                 let id = section.page.running[i]?;
                 Some((kind, format!("{kind}{id}"), part.as_deref()?))
             })
         })
 }
 
-pub(crate) fn references(w: &mut XmlWriter, ids: [Option<usize>; 2]) {
+pub(crate) fn references(w: &mut XmlWriter, ids: [Option<usize>; 6]) {
     for (i, id) in ids.into_iter().enumerate() {
         if let Some(id) = id {
-            w.start_element(if i == 0 {
+            w.start_element(if i % 2 == 0 {
                 "w:headerReference"
             } else {
                 "w:footerReference"
             });
-            w.write_attribute("w:type", "default");
-            w.write_attribute_fmt("r:id", format_args!("{}{id}", KINDS[i]));
+            w.write_attribute("w:type", VARIANTS[i / 2]);
+            w.write_attribute_fmt("r:id", format_args!("{}{id}", KINDS[i % 2]));
             w.end_element();
         }
     }
@@ -161,7 +214,7 @@ fn render(engine: &mut Engine, span: Span, i: usize, source: Option<&Source>) ->
         Some(Source::Number(Numbering::Func(_), _)) => {
             engine.sink.warn(warning!(span, "custom page numbering functions are unsupported in DOCX"; hint: "use a page numbering pattern such as \"1 / 1\""));
         }
-        None => {}
+        Some(Source::Blank) | None => {}
     }
     w.end_document()
 }

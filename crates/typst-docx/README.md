@@ -91,3 +91,31 @@ with built-in defaults. It omits themes, table styles, headers, footers,
 numbering definitions, macros, relationships and body content. Use literal
 colors and font names when theme resolution matters. This feature creates
 a fresh document and cannot replace placeholders in existing body text.
+
+## Sections and exact spacing
+
+```typ
+#set page(header: [Quarterly report], numbering: "1 / 1")
+#set heading(numbering: "第1章")
+#docx.section(first-header: [Draft], first-footer: none, even-header: [Finance])
+= Scope
+#docx.par(line: 24pt, before: 4pt, after: 8pt)[Reporting period]
+#docx.section()
+= Appendix
+```
+
+Use `docx.section` at the document root. The next top-level content starts
+a section. All four slots (first and even headers and footers) default
+to `auto`, which copies the regular header or footer, including live page
+numbers. Use `none` for a blank slot. A new call resets all overrides.
+An adjacent hard page break before a section is folded into the section
+break. Other output formats ignore the section directive.
+
+Use `#set docx.par(line: 24pt)` for a document default or wrap body
+paragraphs to change only a specific passage. An explicit line height is
+exact and can clip tall equations. Omitted settings inherit paragraph
+spacing. Non-Word targets keep the body and ordinary Typst spacing.
+
+Common heading patterns include `第1章`, `第一章`, `（一）`, `(1)` and
+`一.1`. When Word cannot reliably strip punctuation from a reference,
+including ASCII parentheses, the reference remains clickable text.
