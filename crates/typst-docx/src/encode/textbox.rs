@@ -1,4 +1,4 @@
-//! Editable WordprocessingShape text boxes with fixed physical dimensions.
+//! Editable `WordprocessingShape` text boxes with fixed physical dimensions.
 
 use typst_library::diag::{SourceResult, bail};
 use typst_library::docx::DocxTextboxElem;
