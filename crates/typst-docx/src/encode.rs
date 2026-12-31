@@ -658,8 +658,21 @@ impl Body {
                 if self.notes.writing { "FootnoteText" } else { "Normal" },
             );
         }
-        if self.keep_row_with_next {
-            empty(w, "w:keepNext");
+        // Pagination properties precede numbering in WordprocessingML. A
+        // merged row must stay with its continuation even if the paragraph
+        // explicitly disables keep-next. Emit each property at most once.
+        let keep_next = self.keep_row_with_next.then_some(true).or(layout.keep_next);
+        for (name, setting) in [
+            ("w:keepNext", keep_next),
+            ("w:keepLines", layout.keep_lines),
+            ("w:pageBreakBefore", layout.page_break_before),
+            ("w:widowControl", layout.widow_control),
+        ] {
+            match setting {
+                Some(true) => empty(w, name),
+                Some(false) => val(w, name, 0),
+                None => {}
+            }
         }
         let numbered = number.is_some();
         if let Some(id) = number.take() {

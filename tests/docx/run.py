@@ -19,6 +19,11 @@ SOURCE = Path(__file__).with_name("report.typ").resolve()
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
+PNG = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAACklEQVQI12NoAAAAggCB3UNq9AAA"
+    "AABJRU5ErkJggg=="
+)
+
 
 def text(element):
     return "".join(t.text or "" for t in element.iter(W + "t"))
@@ -330,6 +335,35 @@ Ordinary"""
                                    for k in ("lineRule", "line", "before", "after")), expected)
         pdf = self.cli("compile", "-f", "pdf", "-", "-", source=src)
         self.assertTrue(pdf.startswith(b"%PDF-"))
+
+    def test_paragraph_pagination_flags_and_inheritance(self):
+        src = """Plain
+
+#set docx.par(keep-lines: true, widow-control: false)
+#docx.par(keep-next: true, page-break-before: true, line: 18pt)[Start]
+
+#docx.par(keep-next: false, keep-lines: false, page-break-before: false,
+          widow-control: true)[Override]
+
+Inherited"""
+        doc = self.export(src)["word/document.xml"]
+        flags = ["keepNext", "keepLines", "pageBreakBefore", "widowControl"]
+        values = {}
+        for p in doc.iter(W + "p"):
+            if not text(p):
+                continue
+            props = p.find(W + "pPr")
+            values[text(p)] = [
+                node.get(W + "val", "1") if (node := props.find(W + key)) is not None else None
+                for key in flags
+            ]
+        self.assertEqual(values, {
+            "Plain": [None, None, None, None],
+            "Start": ["1", "1", "1", "0"],
+            "Override": ["0", "0", "0", "1"],
+            "Inherited": [None, "1", None, "0"],
+        })
+        self.assertTrue(self.cli("compile", "-f", "pdf", "-", "-", source=src).startswith(b"%PDF-"))
 
     def test_invalid_docx_spacing(self):
         for args in ("line: 0pt", "line: -1pt", "before: -1pt", "after: -1pt", "line: 1585pt"):
@@ -708,18 +742,58 @@ Compare @first and @sales.""")
         self.assertEqual(rows[1:], [[f"Item {i}", str(i)] for i in range(40)])
         self.assertIn("Tail", text(doc))
 
+    def test_floating_image_positions_wrapping_and_inline_default(self):
+        wp = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+        drawing = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+        image = f'#image(bytes({tuple(PNG)}), width: 24pt, alt: "A & B")'
+        modes = [("square", "wrapSquare"), ("none", "wrapNone"),
+                 ("top-bottom", "wrapTopAndBottom"), ("behind", "wrapNone")]
+        src = "\n\n".join([image] + [
+            f'#docx.float(x: 20pt, y: 10pt, wrap: "{mode}")[{image}]' for mode, _ in modes
+        ])
+        parts = self.export(src)
+        doc = parts["word/document.xml"]
+        self.assertEqual(len(list(doc.iter(wp + "inline"))), 1)
+        anchors = list(doc.iter(wp + "anchor"))
+        self.assertEqual(len(anchors), len(modes))
+        ids = [p.get("id") for p in doc.iter(wp + "docPr")]
+        self.assertEqual(len(set(ids)), 5)
+        for anchor, (mode, wrap) in zip(anchors, modes):
+            with self.subTest(mode=mode):
+                for axis, origin, offset in [("H", "margin", "254000"), ("V", "paragraph", "127000")]:
+                    pos = anchor.find(wp + "position" + axis)
+                    self.assertEqual(pos.get("relativeFrom"), origin)
+                    self.assertEqual(pos.findtext(wp + "posOffset"), offset)
+                self.assertEqual(anchor.get("behindDoc"), "1" if mode == "behind" else "0")
+                self.assertIsNotNone(anchor.find(wp + wrap))
+                if mode == "square":
+                    self.assertEqual(anchor.find(wp + wrap).get("wrapText"), "bothSides")
+                self.assertEqual(anchor.find(wp + "docPr").get("descr"), "A & B")
+                rid = anchor.find(f".//{drawing}blip").get(R + "embed")
+                rels = parts["word/_rels/document.xml.rels"]
+                rel = rels.find(f"{{*}}Relationship[@Id='{rid}']")
+                self.assertTrue(rel.get("Type").endswith("/image"))
+        self.assertTrue(self.cli("compile", "-f", "pdf", "-", "-", source=src).startswith(b"%PDF-"))
+
+    def test_invalid_floating_image_content(self):
+        image = f'#image(bytes({tuple(PNG)}), width: 24pt)'
+        for body in ["", "Only text", image + image]:
+            with self.subTest(body=body):
+                data = self.cli("compile", "-f", "docx", "-", "-",
+                                source=f"#docx.float[{body}]", error="docx.float")
+                self.assertEqual(data, b"")
+
+        self.cli("compile", "-f", "docx", "-", "-",
+                 source=f'#docx.float(wrap: "invalid")[{image}]', error="invalid")
+
     def test_embedded_images(self):
         # Independent 1x1 white PNG and JPEG. No image libraries or files needed.
-        png = b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAACklEQVQI12NoAAAAggCB3UNq9AAA"
-            "AABJRU5ErkJggg=="
-        )
         jpeg = b64decode(
             "/9j/4AAQSkZJRgABAQAAAAAAAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkI"
             "CQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAABAAEBAREA/8QAFAABAAAAAAAA"
             "AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
         )
-        src = "\n\n".join(f"#image(bytes({tuple(blob)}), width: 24pt)" for blob in [png, jpeg])
+        src = "\n\n".join(f"#image(bytes({tuple(blob)}), width: 24pt)" for blob in [PNG, jpeg])
         data = self.cli("compile", "-f", "docx", "-", "-", source=src)
         with zipfile.ZipFile(io.BytesIO(data)) as package:
             doc = ET.fromstring(package.read("word/document.xml"))
@@ -730,7 +804,7 @@ Compare @first and @sales.""")
                 rel = rels.find("{*}Relationship[@Id='%s']" % blip.get(R + "embed"))
                 self.assertTrue(rel.get("Type").endswith("/image"))
                 images.append(package.read("word/" + rel.get("Target")))
-            self.assertEqual(images, [png, jpeg])
+            self.assertEqual(images, [PNG, jpeg])
 
     def test_table(self):
         doc = self.fixture("structures.typ")["word/document.xml"]

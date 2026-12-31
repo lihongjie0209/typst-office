@@ -136,6 +136,26 @@ Paper options are a3, a4, a5, letter, legal and tabloid. Choose portrait or
 landscape. A zero page count allows as many pages as needed. For fixed
 scaling, replace both fit settings with `scale:` from 10 to 400 percent.
 
+Use absolute Typst lengths for `margins`, either a single value for all
+four sides or a dictionary with `left`, `right`, `top`, `bottom`, `header`
+and `footer`. Set `center-horizontally` or `center-vertically` to center
+the printed area. Manual breaks follow the specified one-based row or
+column indices. Excel ignores manual breaks in fit-to-page mode, so the
+exporter rejects that combination.
+
+```typ
+#let print-layout = excel.print(
+  paper: "a4", margins: (left: 15mm, right: 15mm, header: 8mm),
+  header: "&LQuarterly report&R&A", footer: "&C&P / &N",
+  row-breaks: (40, 80), column-breaks: (12,), center-horizontally: true,
+)
+```
+
+Excel header and footer controls include `&L`, `&C`, `&R` for alignment,
+`&A` for sheet name, `&P` for page number and `&N` for total pages. Escape
+literal ampersands as `&&`. Each string can have up to 255 UTF-16 units.
+Header and footer pictures are unsupported.
+
 ## Positioned cells, range defaults and combination charts
 
 ```typ
@@ -193,14 +213,37 @@ that computes the ranges from a variable number of data records.
 The pivot occupies a dedicated sheet. The source is a named table in the
 same workbook. Select the row and value columns by their exact display
 titles. Each column must contain either nonempty text or numbers throughout.
-Group by one text column and aggregate one numeric column with `sum` (default),
-`count` or `average`. The grand average uses all records. Group labels
+Group by one text column and aggregate numeric columns with `sum` (default),
+`count`, `min`, `max` or `average`. The grand average uses all records. Group labels
 differing only by case are rejected. Refresh in Excel after editing the
 source table. The file contains the underlying data in its pivot cache.
 
 Limits per pivot are 500,000 source cells, 100,000 groups and 16 MiB of
 text. Each workbook allows 16 pivots and 2,000,000 cached cells in total.
 The visible summary also counts toward the workbook cell budget.
+
+## Multiple measures and a report filter
+
+Use a single column title or an array of up to 64 measures. A measure
+dictionary accepts `field`, optional `aggregate` and optional `title`.
+The top-level aggregate is the default. Give repeated measures unique
+titles that do not collide with source column names.
+
+```typ
+#let summary = excel.pivot(
+  "Summary", source: "Sales", rows: "Region", filter: "Category",
+  values: (
+    "Revenue",
+    (field: "Revenue", aggregate: "average", title: "Mean revenue"),
+    (field: "Cost", aggregate: "max", title: "Highest cost"),
+  ),
+)
+```
+
+The optional report filter uses one other text column and starts with all
+items selected. Multiple measures appear side by side. See
+`tests/office-code/metrics.typ`. A pivot allows at most 2,000,000
+record-measure pairs and 500,000 group-measure results.
 
 ## Protected input sheets
 

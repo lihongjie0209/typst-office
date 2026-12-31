@@ -135,3 +135,26 @@ clip tall content. Use auto tracks to allow growth. A cell with
 that consecutive rows stay together. Word makes the final pagination
 decision. Percentage insets use the spanned dimensions. Vertical insets
 on flexible tracks use a one-line estimate per row.
+
+## Pagination and anchored pictures
+
+```typ
+#set docx.par(widow-control: true)
+#docx.par(keep-next: true)[Approval]
+#docx.par(keep-lines: true)[Reviewer and date]
+#docx.par(page-break-before: true)[Appendix]
+#docx.float(x: 20pt, y: 10pt, wrap: "square")[#image("mark.png", width: 42pt)]
+```
+
+Pagination properties apply to body paragraphs. Explicit `false` overrides
+inherited settings. A vertically merged row can still force `keep-next`.
+Use `keep-lines` to keep lines in one paragraph together, and `keep-next`
+to join consecutive paragraphs. In Word, widow control avoids leaving
+one isolated line at the start or end of a page.
+
+A float contains one image in the main story. Positive offsets run right
+from the left margin and down from the anchor paragraph. Negative offsets
+are allowed. Wrap modes are `square` (default), `top-bottom`, `none` (in front
+of text) and `behind`. Other targets keep the body in normal flow. For a
+separate PDF layout, see `tests/office-code/memo.typ` and `components.typ`.
+Compile `mark.typ` to `mark.png` in that directory first.

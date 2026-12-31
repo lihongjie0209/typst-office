@@ -7,7 +7,7 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections','captions') {
+    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections','captions','memo') {
         $path = Join-Path $Directory "$name.docx"
         $doc = $word.Documents.Open($path, $false, $true, $false)
         try {
@@ -29,6 +29,17 @@ try {
                 if ($doc.TablesOfContents.Item(1).Range.Paragraphs.Count -lt 2) {
                     throw 'Table of contents update failed'
                 }
+            }
+            if ($name -eq 'memo') {
+                $picture = $doc.Shapes.Item(1)
+                $first = $doc.Paragraphs.Item(1).Format
+                $last = $doc.Paragraphs.Item($doc.Paragraphs.Count).Format
+                $previous = $doc.Paragraphs.Item($doc.Paragraphs.Count - 1).Format
+                if ($picture.Left -ne 398 -or $picture.Top -ne -32 -or
+                    $picture.WrapFormat.Type -ne 0 -or $picture.AlternativeText -ne 'Quarterly report' -or
+                    !$first.KeepWithNext -or !$previous.KeepWithNext -or $last.KeepWithNext -or
+                    !$last.KeepTogether -or !$last.WidowControl) { throw 'Anchor or pagination mismatch' }
+                [ordered]@{file='memo';shapes=$doc.Shapes.Count;pagination=$true} | ConvertTo-Json -Compress
             }
             if ($name -eq 'captions') {
                 $null = $doc.Fields.Update()
@@ -265,5 +276,29 @@ try {
             throw "Unexpected chart types $types"
         }
         [ordered]@{file='chart-gallery';types=$types} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'metrics.xlsx'),0,$true)
+    try {
+        $source = $book.Worksheets.Item(1)
+        $pg = $source.PageSetup
+        if ([math]::Abs($pg.LeftMargin - 15 * 72 / 25.4) -gt 0.1 -or
+            [math]::Abs($pg.HeaderMargin - 8 * 72 / 25.4) -gt 0.1 -or
+            !$pg.CenterHorizontally -or $pg.RightHeader -ne '&A' -or
+            $pg.CenterFooter -notlike '*&P*&N*' -or $source.HPageBreaks.Count -ne 1) {
+            throw 'Incorrect page setup or manual break'
+        }
+        $summary = $book.Worksheets.Item(2)
+        $pivot = $summary.PivotTables().Item(1)
+        if ($pivot.DataFields().Count -ne 4 -or $pivot.PageFields().Count -ne 1 -or
+            $summary.Range('B7').Value2 -ne 420 -or $summary.Range('C7').Value2 -ne 105) {
+            throw 'Initial pivot measures or headers are missing'
+        }
+        $pivot.PageFields(1).CurrentPage = $source.Range('B2').Text
+        if ($summary.Range('B7').Value2 -ne 210 -or $summary.Range('D7').Value2 -ne 72 -or
+            $summary.Range('E7').Value2 -ne 54) { throw 'Pivot filter failed' }
+        $source.Range('C2').Value2 = 180.0
+        if (!$pivot.RefreshTable() -or $summary.Range('B7').Value2 -ne 270 -or
+            $summary.Range('C7').Value2 -ne 135) { throw 'Filtered pivot refresh failed' }
+        [ordered]@{file='metrics';measures=4;total=420;filtered=210;refreshed=270} | ConvertTo-Json -Compress
     } finally { $book.Close($false) }
 } finally { $excel.Quit() }

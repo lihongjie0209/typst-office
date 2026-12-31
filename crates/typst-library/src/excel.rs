@@ -62,20 +62,31 @@ pub fn pivot(
     /// The text column to group by.
     #[named]
     rows: Option<Str>,
-    /// The numeric column to summarize.
+    /// A numeric column title or a nonempty array of measures. Each measure
+    /// is a column title or a dictionary with `field`, optional `aggregate`
+    /// and optional `title`. For example, `("Amount", (field: "Amount",
+    /// aggregate: "average", title: "Mean"))` displays two summaries.
     #[named]
-    values: Option<Str>,
-    /// The summary operation, one of `"sum"`, `"count"` or `"average"`.
+    values: Option<Value>,
+    /// An optional text column for the report filter. All items are
+    /// selected when the workbook first opens.
+    #[named]
+    filter: Option<Str>,
+    /// Default operation for measures without their own aggregate. Choose
+    /// `"sum"`, `"count"`, `"average"`, `"min"` or `"max"`.
     #[named]
     #[default("sum".into())]
     aggregate: Str,
 ) -> StrResult<Dict> {
-    let spec = dict! {
+    let mut spec = dict! {
         "source" => source.ok_or("missing pivot source")?,
         "rows" => rows.ok_or("missing pivot rows")?,
         "values" => values.ok_or("missing pivot values")?,
         "aggregate" => aggregate,
     };
+    if let Some(filter) = filter {
+        spec.insert("filter".into(), Value::Str(filter));
+    }
     Ok(dict! { "name" => name, "pivot" => spec })
 }
 
@@ -276,6 +287,31 @@ pub fn print(
     /// A fixed percentage from 10 to 400.
     #[named]
     scale: Option<i64>,
+    /// An Excel header string. Use `&L`, `&C`, or `&R` to select the left,
+    /// center, or right section, `&A` for the sheet name and `&&` for an ampersand.
+    #[named]
+    header: Option<Str>,
+    /// An Excel footer string using the same controls as the header.
+    /// For example, `"&C&P / &N"` shows the page number and total pages.
+    #[named]
+    footer: Option<Str>,
+    /// An absolute length for all four margins, or a dictionary of lengths
+    /// for `left`, `right`, `top`, `bottom`, `header`, and `footer`.
+    #[named]
+    margins: Option<Value>,
+    /// Insert page breaks after these one-based rows. Manual breaks cannot
+    /// be combined with fitting the sheet to a specific number of pages.
+    #[named]
+    row_breaks: Option<Array>,
+    /// Insert page breaks after these one-based columns.
+    #[named]
+    column_breaks: Option<Array>,
+    /// Center the printed content horizontally.
+    #[named]
+    center_horizontally: Option<bool>,
+    /// Center the printed content vertically.
+    #[named]
+    center_vertically: Option<bool>,
 ) -> Dict {
     let mut props = Dict::new();
     for (name, value) in [
@@ -287,6 +323,13 @@ pub fn print(
         ("fit-width", fit_width.map(Value::Int)),
         ("fit-height", fit_height.map(Value::Int)),
         ("scale", scale.map(Value::Int)),
+        ("header", header.map(Value::Str)),
+        ("footer", footer.map(Value::Str)),
+        ("margins", margins),
+        ("row-breaks", row_breaks.map(Value::Array)),
+        ("column-breaks", column_breaks.map(Value::Array)),
+        ("center-horizontally", center_horizontally.map(Value::Bool)),
+        ("center-vertically", center_vertically.map(Value::Bool)),
     ] {
         if let Some(value) = value {
             props.insert(name.into(), value);

@@ -1,7 +1,9 @@
-//! Inline `DrawingML` pictures, retaining the original encoded image bytes.
+//! Inline and anchored `DrawingML` pictures, retaining the original encoded image bytes.
 
+use typst_library::diag::{SourceResult, bail};
+use typst_library::docx::{DocxFloatElem, FloatWrap};
 use typst_library::foundations::{Bytes, Packed, Resolve, Smart, StyleChain};
-use typst_library::layout::{Abs, Size, Sizing};
+use typst_library::layout::{Abs, Length, Size, Sizing};
 use typst_library::visualize::{
     ExchangeFormat, ImageElem, ImageFit, ImageFormat, RasterFormat, RasterImage,
 };
@@ -24,6 +26,57 @@ pub(crate) struct Image {
     /// Symmetric horizontal and vertical insets, in thousandths of a percent.
     inset: (u32, u32),
     fit: ImageFit,
+    anchor: Option<Anchor>,
+}
+
+/// Offsets in signed English Metric Units, relative to the text margin
+/// horizontally and the containing paragraph vertically.
+#[derive(Debug, Copy, Clone)]
+struct Anchor {
+    x: i32,
+    y: i32,
+    wrap: FloatWrap,
+}
+
+impl Anchor {
+    fn start(self, w: &mut XmlWriter, id: usize) {
+        w.start_element("wp:anchor");
+        w.write_attribute("simplePos", "0");
+        w.write_attribute("relativeHeight", &id);
+        w.write_attribute(
+            "behindDoc",
+            if self.wrap == FloatWrap::Behind { "1" } else { "0" },
+        );
+        w.write_attribute("locked", "0");
+        w.write_attribute("layoutInCell", "1");
+        w.write_attribute("allowOverlap", "1");
+        w.start_element("wp:simplePos");
+        w.write_attribute("x", "0");
+        w.write_attribute("y", "0");
+        w.end_element();
+        for (name, origin, offset) in
+            [("wp:positionH", "margin", self.x), ("wp:positionV", "paragraph", self.y)]
+        {
+            w.start_element(name);
+            w.write_attribute("relativeFrom", origin);
+            w.start_element("wp:posOffset");
+            w.write_text_fmt(format_args!("{offset}"));
+            w.end_element();
+            w.end_element();
+        }
+    }
+
+    fn wrapping(self, w: &mut XmlWriter) {
+        match self.wrap {
+            FloatWrap::Square => {
+                w.start_element("wp:wrapSquare");
+                w.write_attribute("wrapText", "bothSides");
+            }
+            FloatWrap::TopBottom => w.start_element("wp:wrapTopAndBottom"),
+            FloatWrap::None | FloatWrap::Behind => w.start_element("wp:wrapNone"),
+        }
+        w.end_element();
+    }
 }
 
 pub(crate) fn image(elem: &Packed<ImageElem>, styles: StyleChain) -> Option<Image> {
@@ -84,6 +137,7 @@ pub(crate) fn image(elem: &Packed<ImageElem>, styles: StyleChain) -> Option<Imag
         height: emu(height),
         inset,
         fit,
+        anchor: None,
     })
 }
 
@@ -102,10 +156,34 @@ impl Image {
             height: emu(size.y.to_pt()),
             inset: (0, 0),
             fit: ImageFit::Stretch,
+            anchor: None,
         }
     }
 
-    /// Write an inline drawing inside the current run.
+    pub fn anchor(
+        &mut self,
+        elem: &Packed<DocxFloatElem>,
+        styles: StyleChain,
+    ) -> SourceResult<()> {
+        let offset = |length: Length| -> SourceResult<i32> {
+            let emu = (length.resolve(styles).to_pt() * 12_700.).round();
+            if !(i32::MIN as f64..=i32::MAX as f64).contains(&emu) {
+                bail!(
+                    elem.span(),
+                    "docx.float offset is outside the Word coordinate range"
+                );
+            }
+            Ok(emu as i32)
+        };
+        self.anchor = Some(Anchor {
+            x: offset(elem.x.get(styles))?,
+            y: offset(elem.y.get(styles))?,
+            wrap: elem.wrap.get(styles),
+        });
+        Ok(())
+    }
+
+    /// Write a drawing inside the current run.
     pub fn write(&self, w: &mut XmlWriter, id: usize) {
         let extent = |w: &mut XmlWriter, name: &str| {
             w.start_element(name);
@@ -126,8 +204,15 @@ impl Image {
         w.write_attribute("xmlns:wp", WP);
         w.write_attribute("xmlns:a", DRAWING);
         w.write_attribute("xmlns:pic", PICTURE);
-        w.start_element("wp:inline");
+        if let Some(anchor) = self.anchor {
+            anchor.start(w, id);
+        } else {
+            w.start_element("wp:inline");
+        }
         extent(w, "wp:extent");
+        if let Some(anchor) = self.anchor {
+            anchor.wrapping(w);
+        }
         w.start_element("wp:docPr");
         w.write_attribute("id", &id);
         w.write_attribute_fmt("name", format_args!("Image {id}"));
@@ -183,7 +268,7 @@ impl Image {
         w.end_element(); // pic:pic
         w.end_element(); // a:graphicData
         w.end_element(); // a:graphic
-        w.end_element(); // wp:inline
+        w.end_element(); // wp:inline or wp:anchor
         w.end_element(); // w:drawing
     }
 }

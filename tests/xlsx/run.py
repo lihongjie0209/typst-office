@@ -41,6 +41,25 @@ PIVOT = """#excel.workbook(
   )),
   excel.pivot("Summary", source: "SalesData", rows: "Region", values: "Amount", aggregate: "sum"),
 )"""
+MULTI_PIVOT = """#excel.workbook(
+  excel.sheet("Sales", table: excel.table(name: "SalesData",
+    data: (
+      (area: "West", sales: 10, price: 6, category: "Retail"),
+      (area: "East", sales: 30, price: 4, category: "Retail"),
+      (area: "West", sales: 20, price: 2, category: "Wholesale"),
+    ),
+    columns: ((key: "area", title: "Region"), (key: "sales", title: "Amount"),
+              (key: "price", title: "Price"), (key: "category", title: "Category")),
+  )),
+  excel.pivot("Summary", source: "SalesData", rows: "Region", filter: "Category",
+    values: (
+      "Amount",
+      (field: "Amount", aggregate: "average", title: "Mean"),
+      (field: "Price", aggregate: "min", title: "Lowest"),
+      (field: "Price", aggregate: "max", title: "Highest"),
+    ),
+  ),
+)"""
 
 
 def cli(*args, source=None, error=None, cwd=None):
@@ -407,6 +426,57 @@ class XlsxTests(unittest.TestCase):
             self.assertEqual(items, ["A&B <West>", "_x005F_x0041_"])
         self.assertEqual(book.cells("Count")["B4"].findtext(X + "v"), "3")
 
+    def test_multi_measure_pivot_with_and_without_report_filter(self):
+        for filtered in [True, False]:
+            with self.subTest(filtered=filtered):
+                src = MULTI_PIVOT if filtered else MULTI_PIVOT.replace('filter: "Category",', "")
+                book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+                cells = book.cells("Summary")
+                top = 3 if filtered else 1
+                self.assertEqual(book.string(cells[f"B{top}"]), "Values")
+                start = top + 1
+                headers = ["Region", "Sum of Amount", "Mean", "Lowest", "Highest"]
+                self.assertEqual([book.string(cells[f"{c}{start}"]) for c in "ABCDE"], headers)
+                self.assertEqual([book.string(cells[f"A{start+i}"]) for i in [1, 2, 3]],
+                                 ["West", "East", "Grand Total"])
+                for i, expected in enumerate([[30, 15, 2, 6], [30, 30, 4, 4], [60, 20, 2, 6]], 1):
+                    self.assertEqual([float(cells[f"{c}{start+i}"].findtext(X + "v"))
+                                      for c in "BCDE"], expected)
+                table = book.parts["xl/pivotTables/pivotTable1.xml"]
+                self.assertEqual(table.find(X + "location").get("ref"), f"A{top}:E{start+3}")
+                self.assertEqual(table.find(X + "location").get("firstDataRow"), "2")
+                fields = list(table.iter(X + "dataField"))
+                self.assertEqual([d.get("name") for d in fields], headers[1:])
+                self.assertEqual([d.get("fld") for d in fields], ["1", "1", "2", "2"])
+                self.assertEqual([d.get("subtotal", "sum") for d in fields],
+                                 ["sum", "average", "min", "max"])
+                self.assertEqual(table.find(f"{X}colFields/{X}field").get("x"), "-2")
+                if filtered:
+                    self.assertEqual(book.string(cells["A1"]), "Category")
+                    self.assertEqual(book.string(cells["B1"]), "(All)")
+                    page, = table.iter(X + "pageField")
+                    self.assertEqual(page.get("fld"), "3")
+                    self.assertEqual(table.find(X + "pivotFields")[3].get("axis"), "axisPage")
+                else:
+                    self.assertIsNone(table.find(X + "pageFields"))
+
+    def test_invalid_pivot_measures_and_filters(self):
+        for key, invalid in [
+            ('filter: "Category"', 'filter: "Missing"'),
+            ('filter: "Category"', 'filter: "Region"'),
+            ('filter: "Category"', 'filter: "Amount"'),
+            ('category: "Retail"', 'category: 1'),
+            ('title: "Mean"', 'title: "Sum of Amount"'),
+            ('aggregate: "average"', 'aggregate: "unknown"'),
+            ('field: "Price"', 'field: "Missing"'),
+            ('field: "Amount", ', ''),
+            ('title: "Mean"', 'other: "Mean"'),
+        ]:
+            with self.subTest(invalid=invalid):
+                self.assertIn(key, MULTI_PIVOT)
+                self.reject(MULTI_PIVOT.replace(key, invalid))
+        self.reject(PIVOT.replace('values: "Amount"', 'values: ()'))
+
     def test_invalid_pivot_source_fields_and_types(self):
         for key, invalid in [
             ('source: "SalesData"', 'source: "Missing"'),
@@ -643,8 +713,43 @@ class XlsxTests(unittest.TestCase):
             ("1", "_xlnm.Print_Titles"): "'Q1''s sales'!$1:$2",
         })
 
+    def test_print_margins_running_content_and_manual_breaks(self):
+        src = """#excel.workbook(excel.sheet("Report", excel.row(1), print: excel.print(
+  header: "&LReport&R&A", footer: "&C&P / &N", scale: 90,
+  margins: (left: 0.5in, right: 10mm, top: 0.9in, bottom: 0.8in, header: 0.25in, footer: 0.2in),
+  row-breaks: (5, 10), column-breaks: (3,),
+  center-horizontally: true, center-vertically: true,
+)))"""
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        sheet = book.sheets["Report"]
+        self.assertEqual(sheet.findtext(f"{X}headerFooter/{X}oddHeader"), "&LReport&R&A")
+        self.assertEqual(sheet.findtext(f"{X}headerFooter/{X}oddFooter"), "&C&P / &N")
+        self.assertEqual(sheet.find(X + "pageSetup").get("scale"), "90")
+        options = sheet.find(X + "printOptions")
+        self.assertEqual(options.get("horizontalCentered"), "1")
+        self.assertEqual(options.get("verticalCentered"), "1")
+        margins = sheet.find(X + "pageMargins")
+        for side, inches in [("left", 0.5), ("right", 10 / 25.4), ("top", 0.9),
+                             ("bottom", 0.8), ("header", 0.25), ("footer", 0.2)]:
+            self.assertAlmostEqual(float(margins.get(side)), inches, places=5)
+        for key, ids in [("rowBreaks", ["5", "10"]), ("colBreaks", ["3"])]:
+            breaks = sheet.find(X + key)
+            self.assertEqual(int(breaks.get("manualBreakCount")), len(ids))
+            self.assertEqual([b.get("id") for b in breaks], ids)
+            self.assertTrue(all(b.get("man") == "1" for b in breaks))
+
     def test_invalid_print_settings(self):
         for args, error in [
+            ('margins: (left: -1pt,)', "print margin"),
+            ('margins: (unknown: 1in,)', "print margin"),
+            ('margins: (top: 1em,)', "print margin"),
+            ('row-breaks: (0,)', "row-breaks"),
+            ('row-breaks: (5, 5)', "row-breaks"),
+            ('column-breaks: (16385,)', "column-breaks"),
+            ('column-breaks: (3,), fit-width: 1', "cannot combine"),
+            ('row-breaks: (2,), fit-height: 0', "cannot combine"),
+            ('header: "&L&G"', "print header"),
+            ('header: "' + '\U0001f310' * 128 + '"', "print header"),
             ('area: "D3:A1"', "print area"),
             ('area: "A1:XFE10"', "print area"),
             ('repeat-rows: "0:2"', "repeat-rows"),

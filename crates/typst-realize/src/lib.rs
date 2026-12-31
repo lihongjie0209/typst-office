@@ -15,6 +15,7 @@ use comemo::Track;
 use ecow::EcoString;
 use typst_html::HtmlElem;
 use typst_library::diag::{At, SourceResult, bail, warning};
+use typst_library::docx::DocxParElem;
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Chainable, Content, Context, ContextElem, Element, NativeElement, NativeShowRule,
@@ -843,9 +844,7 @@ fn finish_interrupted(
     for mut elem in local.iter().filter_map(|style| style.element()) {
         // Word's paragraph-specific settings need the same boundaries as
         // native paragraph properties, but must not split text in PDF/HTML.
-        if elem == typst_library::docx::DocxParElem::ELEM
-            && outer.get(TargetElem::target) == Target::Docx
-        {
+        if elem == DocxParElem::ELEM && outer.get(TargetElem::target) == Target::Docx {
             elem = ParElem::ELEM;
         }
         if last == Some(elem) {
@@ -1110,10 +1109,21 @@ static PAR: GroupingRule = GroupingRule {
     finish: finish_par,
 };
 
+/// Pagination is a property of a Word paragraph. Keep a paragraph node in
+/// otherwise inline fragments such as a named style, list item or table cell.
+fn docx_needs_paragraph(styles: StyleChain) -> bool {
+    styles.get(TargetElem::target) == Target::Docx
+        && (styles.get(DocxParElem::keep_next).is_some()
+            || styles.get(DocxParElem::keep_lines).is_some()
+            || styles.get(DocxParElem::page_break_before).is_some()
+            || styles.get(DocxParElem::widow_control).is_some())
+}
+
 /// DOCX preserves these elements as native inline objects until conversion.
 /// Keep them in their surrounding paragraph, including adjacent spaces.
 fn docx_inline(content: &Content, styles: StyleChain) -> bool {
     content.is::<LinkElem>()
+        || content.is::<typst_library::docx::DocxFloatElem>()
         || content.is::<typst_library::visualize::ImageElem>()
         || content.is::<DirectLinkElem>()
         || content.is::<RefElem>()
@@ -1239,6 +1249,10 @@ fn is_fully_inline_or_neutral(s: &State) -> bool {
         && !s.saw_parbreak
         && let [grouping] = s.groupings.as_slice()
         && std::ptr::eq(grouping.rule, &PAR)
+        && !s
+            .sink
+            .get(grouping.start)
+            .is_some_and(|(_, styles)| docx_needs_paragraph(*styles))
         && s.sink[..grouping.start].iter().all(|(c, styles)| {
             c.is::<TagElem>()
                 || (grouping.rule.effect)(c, *styles) == GroupingEffect::Neutral

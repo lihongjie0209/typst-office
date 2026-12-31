@@ -15,6 +15,10 @@ Windows use `./typst.exe`. Office and .NET are optional for compilation.
 ./typst compile --office-strict captions.typ figures.docx
 ./typst compile --office-strict analysis.typ orders.xlsx
 ./typst compile --office-strict chart-gallery.typ plots.xlsx
+./typst compile mark.typ mark.png
+./typst compile --office-strict memo.typ approval.docx
+./typst compile memo.typ approval.pdf
+./typst compile --office-strict metrics.typ comparison.xlsx
 ./typst compile --office-strict sales.typ sales-report.xlsx
 ./typst compile --office-strict charts.typ dashboard.xlsx
 ./typst compile --office-strict branded.typ summary.docx
@@ -48,6 +52,19 @@ accidental edits only. Anyone with the file can read the stored formulas.
 
 Open `captions.docx` in Word and update fields after changing the figures.
 The figure and table sequences are independent.
+
+## Reuse the components
+
+The `components.typ` module defines a memo layout, a signature block, a print
+setup and a regional pivot report. Import only the functions you need. The
+memo uses a floating PNG in Word and Typst placement in PDF. Recompile
+`mark.typ` after changing the theme to regenerate the graphic.
+
+In `metrics.xlsx`, the first sheet has a page break after the third row.
+The second sheet groups sales by region. Choose a product category in B1
+to filter all four measures. After editing the source table, refresh the
+pivot in Excel. See `metrics.typ` for the data and `components.typ` for
+the measure definitions and print options.
 
 ## Compatibility
 

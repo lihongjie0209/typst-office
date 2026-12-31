@@ -3,7 +3,7 @@
 use comemo::Track;
 use typst_library::World;
 use typst_library::diag::{At, SourceResult, bail, warning};
-use typst_library::docx::{SectionElem, StyleElem, TemplateElem};
+use typst_library::docx::{DocxFloatElem, SectionElem, StyleElem, TemplateElem};
 use typst_library::engine::Engine;
 use typst_library::format::DocumentFormatOptions;
 use typst_library::foundations::{
@@ -575,6 +575,40 @@ impl Converter<'_, '_> {
                 }
             }
             out.push(Node::InternalLink { dest: elem.loc, body });
+        } else if let Some(elem) = child.to_packed::<DocxFloatElem>() {
+            if self.in_note {
+                bail!(span, "docx.float is not supported in footnotes");
+            }
+            // Reject unrelated graphics even if the renderer would rasterize
+            // them into an image node. Allow whitespace around a single image.
+            let mut image = None;
+            let mut valid = true;
+            elem.body.sequence_recursive_for_each(&mut |item| {
+                if !item.is::<SpaceElem>()
+                    && (!item.is::<ImageElem>() || image.replace(item).is_some())
+                {
+                    valid = false;
+                }
+            });
+            let Some(image) = image.filter(|_| valid) else {
+                bail!(span, "docx.float expects exactly one image");
+            };
+            let mut nodes = self.inline(image, styles, format)?;
+            let mut anchored = false;
+            for node in &mut nodes {
+                match node {
+                    Node::Tag(_) => {}
+                    Node::Image(image) if !anchored => {
+                        image.anchor(elem, styles)?;
+                        anchored = true;
+                    }
+                    _ => bail!(span, "docx.float expects exactly one image"),
+                }
+            }
+            if !anchored {
+                bail!(span, "docx.float expects exactly one image");
+            }
+            out.extend(nodes);
         } else if let Some(elem) = child.to_packed::<ImageElem>()
             && let Some(image) = crate::image::image(elem, styles)
         {

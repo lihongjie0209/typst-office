@@ -1,7 +1,7 @@
 //! Word-specific inputs for editable document export.
 
 use crate::foundations::{
-    Content, Module, Scope, ShowFn, Smart, Str, Target, TargetElem, elem,
+    Cast, Content, Module, Scope, ShowFn, Smart, Str, Target, TargetElem, elem,
 };
 use crate::layout::Length;
 use crate::loading::DataSource;
@@ -13,6 +13,7 @@ pub(super) fn module() -> Module {
     scope.define_elem::<SectionElem>();
     scope.define_elem::<StyleElem>();
     scope.define_elem::<DocxParElem>();
+    scope.define_elem::<DocxFloatElem>();
     Module::new("docx", scope)
 }
 
@@ -53,12 +54,50 @@ pub struct StyleElem {
     pub body: Content,
 }
 
-/// Set Word paragraph spacing without changing the body on other targets.
+/// Anchor a picture to its paragraph in Word. Other targets retain the body
+/// without floating it. The picture can be repositioned after export.
+///
+/// For example, `#docx.float(x: 20pt, y: 10pt)[#image("logo.png")]`
+/// puts the picture 20 points to the right of the left margin and 10 points
+/// below the top of the paragraph.
+#[elem(name = "float", title = "Word Floating Image", since = "unreleased")]
+pub struct DocxFloatElem {
+    /// Horizontal offset from the left margin. Positive values move right.
+    #[default]
+    pub x: Length,
+    /// Vertical offset from the paragraph. Positive values move down.
+    #[default]
+    pub y: Length,
+    /// How surrounding text flows around the picture.
+    #[default(FloatWrap::Square)]
+    pub wrap: FloatWrap,
+    /// A single image.
+    #[required]
+    pub body: Content,
+}
+
+/// How text flows around a floating picture in Word.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Cast)]
+pub enum FloatWrap {
+    /// Flow on both sides of the picture's bounding rectangle.
+    Square,
+    /// Put the picture in front of text without wrapping.
+    None,
+    /// Allow text above and below the picture only.
+    TopBottom,
+    /// Put the picture behind text without wrapping.
+    Behind,
+}
+
+/// Set Word paragraph spacing and pagination. Other targets retain the body.
 ///
 /// Omitted properties inherit the current settings. For example,
 /// `#docx.par(line: 28pt, before: 4pt, after: 6pt)[Text]` uses an exact
 /// line height and independent paragraph gaps. An exact line height can
 /// clip tall equations or inline pictures in Word.
+///
+/// Use `false` to turn off a pagination setting inherited from a Word style.
+/// Rows in a vertical cell merge stay together even with `keep-next: false`.
 #[elem(name = "par", title = "Word Paragraph", since = "unreleased")]
 pub struct DocxParElem {
     /// Exact line height, overriding paragraph leading.
@@ -67,6 +106,14 @@ pub struct DocxParElem {
     pub before: Option<Length>,
     /// Space below each paragraph, overriding paragraph spacing.
     pub after: Option<Length>,
+    /// Keep the paragraph with the following paragraph on the same page.
+    pub keep_next: Option<bool>,
+    /// Keep all lines of the paragraph together on one page when possible.
+    pub keep_lines: Option<bool>,
+    /// Start the paragraph on a new page.
+    pub page_break_before: Option<bool>,
+    /// Prevent an isolated first or last line on a page.
+    pub widow_control: Option<bool>,
     /// Paragraphs to format.
     #[required]
     pub body: Content,
@@ -81,5 +128,9 @@ pub(crate) const PAR_RULE: ShowFn<DocxParElem> = |elem, _, styles| {
     Ok(body
         .set(DocxParElem::line, elem.line.get(styles))
         .set(DocxParElem::before, elem.before.get(styles))
-        .set(DocxParElem::after, elem.after.get(styles)))
+        .set(DocxParElem::after, elem.after.get(styles))
+        .set(DocxParElem::keep_next, elem.keep_next.get(styles))
+        .set(DocxParElem::keep_lines, elem.keep_lines.get(styles))
+        .set(DocxParElem::page_break_before, elem.page_break_before.get(styles))
+        .set(DocxParElem::widow_control, elem.widow_control.get(styles)))
 };

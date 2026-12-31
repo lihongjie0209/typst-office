@@ -37,8 +37,12 @@ with tempfile.TemporaryDirectory() as tmp:
     # Keep imports relative so both examples use the same data and theme.
     for path in Path("tests/office-code").glob("*.typ"):
         shutil.copy2(path, package)
-    for example, ext in (("review", "docx"), ("ledger", "xlsx"), ("dashboard", "xlsx"),
-                         ("analysis", "xlsx")):
+    # Render the example's editable Typst artwork before compiling its memo.
+    subprocess.run([binary, "compile", "mark.typ", "mark.png"], cwd=package, check=True)
+    (package / "mark.png").chmod(0o644)
+    reports = (("review", "docx"), ("ledger", "xlsx"), ("dashboard", "xlsx"),
+               ("analysis", "xlsx"), ("memo", "docx"), ("metrics", "xlsx"))
+    for example, ext in reports:
         subprocess.run([binary, "compile", "--office-strict", example + ".typ",
                         example + "." + ext], cwd=package, check=True)
         (package / (example + "." + ext)).chmod(0o644)
@@ -68,8 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.unpack_archive(archive, extracted)
     root = extracted / name
     for example, ext in (("office", "docx"), ("branded", "docx"), ("enterprise", "xlsx"),
-                         ("review", "docx"), ("ledger", "xlsx"), ("dashboard", "xlsx"),
-                         ("analysis", "xlsx")):
+                         *reports):
         subprocess.run([root / binary.name, "compile", "--office-strict",
                         example + ".typ", "check." + ext], cwd=root, check=True)
         if (root / ("check." + ext)).read_bytes() != (root / (example + "." + ext)).read_bytes():

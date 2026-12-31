@@ -17,6 +17,10 @@ pub(crate) struct ParagraphLayout {
     line: Option<(i32, &'static str)>,
     indent: Option<(i32, i32)>,
     pub alignment: Option<&'static str>,
+    pub keep_next: Option<bool>,
+    pub keep_lines: Option<bool>,
+    pub page_break_before: Option<bool>,
+    pub widow_control: Option<bool>,
 }
 
 impl ParagraphLayout {
@@ -77,7 +81,17 @@ impl ParagraphLayout {
             .map(|length| checked_twips(length, "after", 0))
             .transpose()?
             .or(gap);
-        Ok(Self { before, after, line, indent, alignment })
+        Ok(Self {
+            before,
+            after,
+            line,
+            indent,
+            alignment,
+            keep_next: styles.get(DocxParElem::keep_next),
+            keep_lines: styles.get(DocxParElem::keep_lines),
+            page_break_before: styles.get(DocxParElem::page_break_before),
+            widow_control: styles.get(DocxParElem::widow_control),
+        })
     }
 
     pub fn write(&self, w: &mut XmlWriter, in_list: bool) {

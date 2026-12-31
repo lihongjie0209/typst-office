@@ -178,25 +178,40 @@ fn cache_xml(p: &Pivot) -> (String, String) {
     (fields, records)
 }
 
+/// Both row and page fields reference shared cache values in first-seen order.
+fn axis_field(xml: &mut String, axis: &str, count: usize) {
+    write!(xml, r#"<pivotField axis="{axis}" compact="0" outline="0" showAll="0"><items count="{}">"#,count+1).unwrap();
+    for i in 0..count {
+        write!(xml, r#"<item x="{i}"/>"#).unwrap();
+    }
+    xml.push_str(r#"<item t="default"/></items></pivotField>"#);
+}
+
 fn table_xml(p: &Pivot, id: usize) -> String {
     let n = p.groups.len();
+    let count = p.measures.len();
+    // Keep one blank row between the report filter and pivot. With more than
+    // one measure, Excel places its synthetic Values field above the captions.
+    let top = if p.filter.is_some() { 3 } else { 1 };
+    let depth = if count > 1 { 2 } else { 1 };
+    let end =
+        rust_xlsxwriter::row_col_to_cell((top + depth + n - 1) as u32, count as u16);
     let mut xml = format!(
-        r#"{XML}<pivotTableDefinition xmlns="{SS}" name="PivotTable{id}" cacheId="{id}" dataCaption="Values" updatedVersion="3" minRefreshableVersion="3" createdVersion="3" compact="0" compactData="0" useAutoFormatting="1"><location ref="A1:B{}" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><pivotFields count="{}">"#,
-        n + 2,
-        p.labels.len()
+        r#"{XML}<pivotTableDefinition xmlns="{SS}" name="PivotTable{id}" cacheId="{id}" dataCaption="Values" updatedVersion="3" minRefreshableVersion="3" createdVersion="3" compact="0" compactData="0" useAutoFormatting="1">"#
     );
+    write!(xml, r#"<location ref="A{top}:{end}" firstHeaderRow="1" firstDataRow="{depth}" firstDataCol="1""#).unwrap();
+    if p.filter.is_some() {
+        xml.push_str(r#" rowPageCount="1" colPageCount="1""#);
+    }
+    write!(xml, r#"/><pivotFields count="{}">"#, p.labels.len()).unwrap();
     let mut rows = 0;
-    let mut values = 0;
     for (i, name) in p.labels.iter().enumerate() {
         if name == &p.rows {
             rows = i;
-            write!(xml,r#"<pivotField axis="axisRow" compact="0" outline="0" showAll="0"><items count="{}">"#,n+1).unwrap();
-            for j in 0..n {
-                write!(xml, r#"<item x="{j}"/>"#).unwrap();
-            }
-            xml.push_str(r#"<item t="default"/></items></pivotField>"#);
-        } else if name == &p.values {
-            values = i;
+            axis_field(&mut xml, "axisRow", n);
+        } else if p.filter == Some(i) {
+            axis_field(&mut xml, "axisPage", p.filter_count);
+        } else if p.measures.iter().any(|measure| measure.index == i) {
             xml.push_str(
                 r#"<pivotField dataField="1" compact="0" outline="0" showAll="0"/>"#,
             );
@@ -208,6 +223,35 @@ fn table_xml(p: &Pivot, id: usize) -> String {
     for i in 0..n {
         write!(xml, r#"<i><x v="{i}"/></i>"#).unwrap();
     }
-    write!(xml,r#"<i t="grand"><x/></i></rowItems><colItems count="1"><i/></colItems><dataFields count="1"><dataField name="{}" fld="{values}" subtotal="{}" baseField="0" baseItem="0"/></dataFields><pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/></pivotTableDefinition>"#,attribute(&p.caption()),p.aggregate).unwrap();
+    xml.push_str(r#"<i t="grand"><x/></i></rowItems>"#);
+    if count > 1 {
+        // -2 is the reserved field index for Excel's Values axis.
+        write!(xml, r#"<colFields count="1"><field x="-2"/></colFields><colItems count="{count}">"#).unwrap();
+        for i in 0..count {
+            write!(xml, r#"<i i="{i}"><x v="{i}"/></i>"#).unwrap();
+        }
+        xml.push_str("</colItems>");
+    } else {
+        xml.push_str(r#"<colItems count="1"><i/></colItems>"#);
+    }
+    if let Some(index) = p.filter {
+        write!(
+            xml,
+            r#"<pageFields count="1"><pageField fld="{index}" hier="-1"/></pageFields>"#
+        )
+        .unwrap();
+    }
+    write!(xml, r#"<dataFields count="{count}">"#).unwrap();
+    for m in &p.measures {
+        write!(
+            xml,
+            r#"<dataField name="{}" fld="{}" subtotal="{}" baseField="0" baseItem="0"/>"#,
+            attribute(&m.caption),
+            m.index,
+            m.aggregate
+        )
+        .unwrap();
+    }
+    xml.push_str(r#"</dataFields><pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/></pivotTableDefinition>"#);
     xml
 }
