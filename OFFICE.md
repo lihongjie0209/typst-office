@@ -53,6 +53,12 @@ accidental edits only. Anyone with the file can read the stored formulas.
 Open `captions.docx` in Word and update fields after changing the figures.
 The figure and table sequences are independent.
 
+Compile `chapters.typ` to see Roman page numbers in the preface and a restart
+at 1 in the main text. Compile `mark.typ` to `mark.png` before compiling
+`overview.typ`. The workbook embeds the logo next to an editable combination
+chart. Change C2 in Orders and refresh Summary to recalculate sales totals,
+average sales and expenses by area and city.
+
 ## Demo layouts
 
 The examples under `tests/office-code` double as regression fixtures.

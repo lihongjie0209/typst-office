@@ -10,7 +10,7 @@ import toml
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT / "sdk"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REPO = "https://github.com/lihongjie0209/typst-office"
 INTERNAL = ["typst-utils", "typst-macros", "typst-syntax", "typst-library"]
 MODULES = ["typst", "typst-eval", "typst-layout", "typst-realize", "typst-html",
@@ -78,7 +78,7 @@ def stage(out, package, sources):
     if public:
         shutil.copytree(SDK / "src", dest / "src")
         shutil.copytree(SDK / "tests", dest / "tests")
-        for fixture in ["docx/columns.typ", "xlsx/matrix.typ"]:
+        for fixture in ["docx/columns.typ", "xlsx/matrix.typ", "docx/chapters.typ", "office-code/overview.typ"]:
             shutil.copy2(ROOT / "tests" / fixture, dest / "tests")
         shutil.copy2(SDK / "README.md", dest)
         deps["typst-assets"] = dependency("typst-assets", {"features": ["fonts"]})

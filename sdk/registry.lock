@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "typst-office"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrayvec",
  "az",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "typst-office-library"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrayvec",
  "az",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "typst-office-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "typst-office-syntax"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ecow",
  "rustc-hash",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "typst-office-utils"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
  "once_cell",

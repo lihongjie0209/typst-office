@@ -1,4 +1,5 @@
 //! Validate the workbook and serialize typed cells to `SpreadsheetML`.
+mod pictures;
 mod pivot;
 mod pivot_xml;
 mod print;
@@ -9,9 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use rust_xlsxwriter::{
-    Chart, ChartType, Color, DocProperties, ExcelDateTime, Format, FormatAlign,
-    FormatBorder, FormatUnderline, Formula, Note, ProtectionOptions, Url, Workbook,
-    Worksheet, XlsxError, row_col_to_cell,
+    Chart, ChartDataLabel, ChartFormat, ChartLegendPosition, ChartLine, ChartMarker,
+    ChartMarkerType, ChartSolidFill, ChartType, Color, DocProperties, ExcelDateTime,
+    Format, FormatAlign, FormatBorder, FormatUnderline, Formula, Note, ProtectionOptions,
+    Url, Workbook, Worksheet, XlsxError, row_col_to_cell,
 };
 use typst_library::foundations::{Array, Datetime, Dict, Value};
 
@@ -102,6 +104,7 @@ struct Budget {
     // Only the current sheet's defaults. Blank cells also consume the cell budget.
     defaults: HashMap<(usize, usize), Dict>,
     dimensions: usize,
+    pictures: pictures::Budget,
     charts: usize,
     points: usize,
     // Current sheet's scatter coordinates awaiting numeric cell values.
@@ -129,6 +132,7 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     let mut positioned = None;
     let mut table = None;
     let mut tables = None;
+    let mut images = None;
     let mut charts = None;
     let mut dimensions = Dimensions::default();
     for (key, value) in sheet {
@@ -162,6 +166,7 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
             ("allow-filter", Value::Bool(enabled)) => {
                 protection.use_autofilter = *enabled;
             }
+            ("images", Value::Array(array)) => images = Some(array),
             ("charts", Value::Array(array)) => charts = Some(array),
             ("heights", Value::Array(array)) if array.len() <= ROWS => {
                 reserve_dimensions(budget, array.len())?;
@@ -246,6 +251,10 @@ fn write_sheet(ws: &mut Worksheet, sheet: &Dict, budget: &mut Budget) -> Result<
     let mut sources = HashSet::new();
     if let Some(charts) = charts {
         insert_charts(ws, charts, &dimensions, budget, &mut sources)?;
+    }
+
+    if let Some(images) = images {
+        pictures::insert(ws, images, &dimensions, &mut budget.pictures)?;
     }
 
     if table.is_some() && tables.is_some() {
@@ -458,6 +467,8 @@ struct Series<'a> {
     label: Option<&'a str>,
     values: SeriesRange,
     plot: Plot,
+    color: Option<Color>,
+    data_labels: bool,
 }
 
 enum Plot {
@@ -472,6 +483,8 @@ fn chart_series(values: &Value, column_chart: bool) -> Result<Vec<Series<'_>>> {
                 label: None,
                 values: SeriesRange::parse(range.as_str())?,
                 plot: Plot::Base,
+                color: None,
+                data_labels: false,
             }]);
         }
         Value::Array(entries) if (1..=255).contains(&entries.len()) => entries,
@@ -489,11 +502,15 @@ fn chart_series(values: &Value, column_chart: bool) -> Result<Vec<Series<'_>>> {
         };
         let mut kind = None;
         let mut secondary = false;
+        let mut series_color = None;
+        let mut data_labels = false;
         for (key, value) in dict {
             match (key.as_str(), value) {
                 ("name" | "values", _) => {}
                 ("kind", Value::Str(s)) => kind = Some(s.as_str()),
                 ("secondary", Value::Bool(b)) => secondary = *b,
+                ("color", v) => series_color = Some(color(v)?),
+                ("data-labels", Value::Bool(b)) => data_labels = *b,
                 _ => {
                     return Err(format!(
                         "unknown or invalid property `{key}` in chart series at index {index}"
@@ -525,6 +542,8 @@ fn chart_series(values: &Value, column_chart: bool) -> Result<Vec<Series<'_>>> {
             label: Some(name),
             values: SeriesRange::parse(range.as_str())?,
             plot,
+            color: series_color,
+            data_labels,
         });
     }
     if !series.iter().any(|s| matches!(s.plot, Plot::Base)) {
@@ -533,7 +552,7 @@ fn chart_series(values: &Value, column_chart: bool) -> Result<Vec<Series<'_>>> {
     Ok(series)
 }
 
-/// Match the writer's chart placement after applying custom and hidden dimensions.
+/// Match the writer's drawing placement after applying custom and hidden dimensions.
 #[derive(Default)]
 struct Dimensions {
     widths: Vec<usize>,
@@ -543,7 +562,7 @@ struct Dimensions {
 }
 
 impl Dimensions {
-    fn fits(&self, row: usize, col: usize) -> bool {
+    fn fits(&self, row: usize, col: usize, width: usize, height: usize) -> bool {
         let fits_axis = |range: std::ops::Range<usize>,
                          sizes: &[usize],
                          hidden: &HashSet<usize>,
@@ -560,9 +579,67 @@ impl Dimensions {
             }
             false
         };
-        fits_axis(col..COLS, &self.widths, &self.hidden_cols, 64, 480)
-            && fits_axis(row..ROWS, &self.heights, &self.hidden_rows, 20, 288)
+        fits_axis(col..COLS, &self.widths, &self.hidden_cols, 64, width)
+            && fits_axis(row..ROWS, &self.heights, &self.hidden_rows, 20, height)
     }
+}
+
+fn configure_chart(
+    chart: &mut Chart,
+    kind: ChartType,
+    spec: &Dict,
+    series: &[Series<'_>],
+) -> Result<()> {
+    for (key, value) in spec {
+        let key = key.as_str();
+        if matches!(key, "kind" | "categories" | "values" | "at" | "title") {
+            continue;
+        }
+        let Value::Str(text) = value else {
+            return Err(format!("expected a string for chart property `{key}`"));
+        };
+        let text = text.as_str();
+        match key {
+            "legend" => {
+                let position = match text {
+                    "left" => ChartLegendPosition::Left,
+                    "right" => ChartLegendPosition::Right,
+                    "top" => ChartLegendPosition::Top,
+                    "bottom" => ChartLegendPosition::Bottom,
+                    "none" => {
+                        chart.legend().set_hidden();
+                        continue;
+                    }
+                    _ => return Err(format!("invalid chart legend position `{text}`")),
+                };
+                chart.legend().set_position(position);
+            }
+            "x-title" | "y-title" | "y2-title" => {
+                chart_label(text, "chart axis title")?;
+                if matches!(kind, ChartType::Pie | ChartType::Doughnut | ChartType::Radar)
+                {
+                    return Err(
+                        "pie, doughnut and radar charts do not support axis titles"
+                            .into(),
+                    );
+                }
+                let axis = match key {
+                    "x-title" => chart.x_axis(),
+                    "y-title" => chart.y_axis(),
+                    _ if series
+                        .iter()
+                        .any(|s| matches!(s.plot, Plot::Line { secondary: true })) =>
+                    {
+                        chart.y2_axis()
+                    }
+                    _ => return Err("y2-title requires a secondary line series".into()),
+                };
+                axis.set_name(text);
+            }
+            _ => return Err(format!("unknown chart property `{key}`")),
+        }
+    }
+    Ok(())
 }
 
 fn insert_charts(
@@ -609,16 +686,13 @@ fn insert_charts(
         }
         let at = field("at")?;
         let title = field("title")?;
-        if spec.len() != 5 {
-            return Err("unknown chart property".into());
-        }
         let (row, col) = address(at)?;
         if !anchors.insert((row, col)) {
             return Err(format!("duplicate chart anchor `{at}`"));
         }
         // Native charts occupy 480 by 288 pixels. Both drawing anchors must
         // fit inside the grid, even when the source data is far to the left.
-        if !dimensions.fits(row, col) {
+        if !dimensions.fits(row, col, 480, 288) {
             return Err(format!("chart at `{at}` would extend outside the worksheet"));
         }
         let count = categories.last - categories.first + 1;
@@ -636,6 +710,7 @@ fn insert_charts(
         };
         sources.extend((categories.first..=categories.last).map(|r| (r, categories.col)));
         let mut chart = Chart::new(kind);
+        configure_chart(&mut chart, kind, spec, &series)?;
         if !title.is_empty() {
             chart_label(title, "chart title")?;
             chart.title().set_name(title);
@@ -643,7 +718,7 @@ fn insert_charts(
         // A combined chart has a single line layer shared by all its line
         // series. Axis selection is independent for each line.
         let mut lines = None;
-        for Series { label, values, plot } in series {
+        for Series { label, values, plot, color, data_labels } in series {
             if count != values.last - values.first + 1 {
                 return Err("chart categories and values must have equal length".into());
             }
@@ -659,6 +734,27 @@ fn insert_charts(
                 .set_values(values.tuple(&name));
             if let Some(label) = label {
                 data.set_name(label);
+            }
+            if data_labels {
+                data.set_data_label(ChartDataLabel::new().show_value());
+            }
+            if let Some(color) = color {
+                if matches!(plot, Plot::Line { .. })
+                    || matches!(kind, ChartType::Line | ChartType::Radar)
+                {
+                    data.set_format(ChartLine::new().set_color(color));
+                } else if matches!(kind, ChartType::Scatter) {
+                    // Scatter plots have markers but no connecting line.
+                    data.set_marker(
+                        ChartMarker::new().set_type(ChartMarkerType::Circle).set_format(
+                            ChartFormat::new()
+                                .set_solid_fill(ChartSolidFill::new().set_color(color))
+                                .set_line(ChartLine::new().set_color(color)),
+                        ),
+                    );
+                } else {
+                    data.set_format(ChartSolidFill::new().set_color(color));
+                }
             }
         }
         if let Some(lines) = lines {

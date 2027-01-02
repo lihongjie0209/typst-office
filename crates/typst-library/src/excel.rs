@@ -4,7 +4,7 @@
 #![expect(clippy::too_many_arguments, reason = "cell styles are named Typst parameters")]
 use crate::diag::{StrResult, bail};
 use crate::foundations::{
-    Array, Dict, IntoValue, Module, Scope, ShowFn, Str, Value, dict, elem, func,
+    Array, Bytes, Dict, IntoValue, Module, Scope, ShowFn, Str, Value, dict, elem, func,
 };
 
 /// The native `excel` module.
@@ -16,6 +16,7 @@ pub(super) fn module() -> Module {
     scope.define_func::<print>();
     scope.define_func::<style>();
     scope.define_func::<chart>();
+    scope.define_func::<image>();
     scope.define_func::<series>();
     scope.define_func::<table>();
     scope.define_func::<validation>();
@@ -60,7 +61,7 @@ pub fn pivot(
     #[named]
     source: Option<Str>,
     /// One text field title or an array of up to four titles for nested
-    /// row groups. Multiple row fields require a single measure.
+    /// row groups. Omit `columns` to show multiple measures side by side.
     #[named]
     rows: Option<Value>,
     /// Optional text field title or array of up to four titles for column
@@ -160,6 +161,10 @@ pub fn sheet(
     #[named]
     #[default]
     styles: Array,
+    /// Floating pictures created with `excel.image`.
+    #[named]
+    #[default]
+    images: Array,
     /// Native charts referencing cells in this worksheet.
     #[named]
     #[default]
@@ -197,6 +202,9 @@ pub fn sheet(
         "validations" => validations,
         "conditions" => conditions,
     };
+    if !images.is_empty() {
+        props.insert("images".into(), Value::Array(images));
+    }
     if protect {
         props.insert("protect".into(), Value::Bool(true));
     }
@@ -222,6 +230,38 @@ pub fn sheet(
         props.insert("table".into(), Value::Dict(spec));
     }
     props
+}
+
+/// Embed a floating PNG or JPEG image in a worksheet. Use
+/// `read("logo.png", encoding: none)` for file data. Set one dimension to
+/// preserve the aspect ratio, both for an exact size, or neither for native pixels.
+#[func(since = "unreleased")]
+pub fn image(
+    /// The encoded picture.
+    data: Bytes,
+    /// The top left cell anchor.
+    #[named]
+    #[default("A1".into())]
+    at: Str,
+    /// Display width in pixels.
+    #[named]
+    width: Option<usize>,
+    /// Display height in pixels.
+    #[named]
+    height: Option<usize>,
+    /// Alternative text for screen readers.
+    #[named]
+    #[default]
+    alt: Str,
+) -> Dict {
+    let mut spec = dict! { "data" => data, "at" => at, "alt" => alt };
+    if let Some(w) = width {
+        spec.insert("width".into(), w.into_value());
+    }
+    if let Some(h) = height {
+        spec.insert("height".into(), h.into_value());
+    }
+    spec
 }
 
 /// Creates a named Excel table from records and an ordered column list.
@@ -423,6 +463,13 @@ pub fn series(
     #[named]
     #[default(false)]
     secondary: bool,
+    /// An opaque color or six-digit RGB hex string for this series.
+    #[named]
+    color: Option<Value>,
+    /// Display each data point's value.
+    #[named]
+    #[default(false)]
+    data_labels: bool,
 ) -> Dict {
     let mut props = dict! {
         "name" => name,
@@ -430,6 +477,12 @@ pub fn series(
     };
     if let Some(kind) = kind {
         props.insert("kind".into(), Value::Str(kind));
+    }
+    if let Some(color) = color {
+        props.insert("color".into(), color);
+    }
+    if data_labels {
+        props.insert("data-labels".into(), Value::Bool(true));
     }
     if secondary {
         props.insert("secondary".into(), Value::Bool(true));
@@ -463,14 +516,37 @@ pub fn chart(
     #[named]
     #[default]
     title: Str,
+    /// Legend position ("left", "right", "top", "bottom") or "none" to hide it.
+    #[named]
+    legend: Option<Str>,
+    /// Horizontal axis title. Pie, doughnut and radar charts reject axis titles.
+    #[named]
+    x_title: Option<Str>,
+    /// Vertical axis title. Pie, doughnut and radar charts reject axis titles.
+    #[named]
+    y_title: Option<Str>,
+    /// Right axis title for a combination chart with a secondary line.
+    #[named]
+    y2_title: Option<Str>,
 ) -> Dict {
-    dict! {
+    let mut props = dict! {
         "kind" => kind,
         "categories" => categories,
         "values" => values,
         "at" => at,
         "title" => title,
+    };
+    for (name, value) in [
+        ("legend", legend),
+        ("x-title", x_title),
+        ("y-title", y_title),
+        ("y2-title", y2_title),
+    ] {
+        if let Some(value) = value {
+            props.insert(name.into(), Value::Str(value));
+        }
     }
+    props
 }
 
 /// Creates a row from plain values, styled cells or formulas.

@@ -27,6 +27,7 @@ pub(super) struct Matrix {
     pub(super) row_keys: Vec<Vec<usize>>,
     pub(super) col_keys: Vec<Vec<usize>>,
     pub(super) counts: Vec<usize>,
+    pub(super) header_rows: usize,
     // Each shared text item points to the first record containing it.
     items: Vec<Vec<usize>>,
     // Includes the grand total row and, if grouped by columns, a total column.
@@ -274,7 +275,7 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
         }
     }
     let measures = measure_list(spec, &labels, &mut seen, &axes, filter)?;
-    if matrix_layout && measures.len() != 1 {
+    if !col_fields.is_empty() && measures.len() != 1 {
         return Err("multiple pivot axes require a single measure".into());
     }
     // Several measures can reuse a single source column. Bound the fanout
@@ -383,7 +384,7 @@ pub(super) fn prepare(sheets: &Array, sheet: &Dict) -> Result<Pivot> {
         records.push(fields);
     }
     let matrix = matrix_layout
-        .then(|| Matrix::build(row_fields, col_fields, &labels, &records, &measures[0]))
+        .then(|| Matrix::build(row_fields, col_fields, &labels, &records, &measures))
         .transpose()?;
     let finish = |entries: Vec<Summary>| {
         entries
@@ -415,8 +416,8 @@ impl Pivot {
     pub(super) fn write(&self, ws: &mut Worksheet, budget: &mut Budget) -> Result<()> {
         let multi = self.measures.len() > 1;
         let cells = if let Some(matrix) = &self.matrix {
-            (matrix.row_fields.len() + matrix.col_keys.len() + 1)
-                * (matrix.row_keys.len() + matrix.col_fields.len() + 2)
+            (matrix.row_fields.len() + matrix.width())
+                * (matrix.row_keys.len() + matrix.header_rows + 1)
         } else {
             (self.measures.len() + 1) * (self.groups.len() + 2) + usize::from(multi)
         } + 2 * usize::from(self.filter.is_some());
@@ -471,12 +472,17 @@ impl Pivot {
 }
 
 impl Matrix {
+    // The grid always includes at least the grand total row.
+    pub(super) fn width(&self) -> usize {
+        self.data[0].len()
+    }
+
     fn build(
         row_fields: Vec<usize>,
         col_fields: Vec<usize>,
         labels: &[String],
         records: &[Vec<Value>],
-        measure: &Measure,
+        measures: &[Measure],
     ) -> Result<Self> {
         // Match the cache writer's first-seen item IDs. Each field has a
         // separate dictionary, independent of the other fields on its axis.
@@ -525,8 +531,12 @@ impl Matrix {
         }
         // Keep room for the row labels and grand totals, including empty
         // intersections: a small sparse input can imply a very large grid.
-        let width = col_keys.len() + 1;
+        // A column axis has a single measure and one total column. Without
+        // that axis each measure has its own column.
+        let width = col_keys.len() + measures.len();
         let height = row_keys.len() + 1;
+        // Multiple measures introduce Excel's synthetic Values field.
+        let header_rows = 1 + col_fields.len() + usize::from(measures.len() > 1);
         if width < col_fields.len() {
             return Err(
                 "pivot has too few data columns to display its field headers".into()
@@ -534,8 +544,7 @@ impl Matrix {
         }
         if row_keys.len() > MAX_GROUPS
             || row_fields.len() + width > COLS
-            || row_fields.len() + width
-                > MAX_CACHE_CELLS / (height + col_fields.len() + 1)
+            || row_fields.len() + width > MAX_CACHE_CELLS / (height + header_rows)
         {
             return Err(
                 "expanded pivot matrix exceeds the worksheet or cell limit".into()
@@ -546,28 +555,33 @@ impl Matrix {
         // averages weighted and distinguishes a missing combination from zero.
         let mut grid = vec![vec![Summary::default(); width]; height];
         for ((row, col), fields) in keys.into_iter().zip(records) {
-            let Value::Float(value) = fields[measure.index] else {
-                return Err(format!(
-                    "pivot values column `{}` must be numeric",
-                    labels[measure.index]
-                ));
-            };
             let r = row_keys.binary_search(&row).unwrap();
             let bottom = height - 1;
-            let right = width - 1;
-            if !col_keys.is_empty() {
-                let c = col_keys.binary_search(&col).unwrap();
-                grid[r][c].add(value, &measure.aggregate);
-                grid[bottom][c].add(value, &measure.aggregate);
+            for (j, measure) in measures.iter().enumerate() {
+                let Value::Float(value) = fields[measure.index] else {
+                    return Err(format!(
+                        "pivot values column `{}` must be numeric",
+                        labels[measure.index]
+                    ));
+                };
+                if !col_keys.is_empty() {
+                    let c = col_keys.binary_search(&col).unwrap();
+                    grid[r][c].add(value, &measure.aggregate);
+                    grid[bottom][c].add(value, &measure.aggregate);
+                }
+                let column = col_keys.len() + j;
+                grid[r][column].add(value, &measure.aggregate);
+                grid[bottom][column].add(value, &measure.aggregate);
             }
-            grid[r][right].add(value, &measure.aggregate);
-            grid[bottom][right].add(value, &measure.aggregate);
         }
         let data = grid
             .into_iter()
             .map(|row| {
                 row.into_iter()
-                    .map(|summary| {
+                    .enumerate()
+                    .map(|(j, summary)| {
+                        let measure =
+                            if col_keys.is_empty() { &measures[j] } else { &measures[0] };
                         (summary.count != 0)
                             .then(|| summary.finish(&measure.aggregate))
                             .transpose()
@@ -580,6 +594,7 @@ impl Matrix {
             col_fields,
             row_keys,
             col_keys,
+            header_rows,
             counts: items.iter().map(Vec::len).collect(),
             items,
             data,
@@ -593,18 +608,28 @@ impl Matrix {
         top: u32,
         highlight: &Format,
     ) -> Result<()> {
-        let header = top + self.col_fields.len() as u32;
+        let header = top + self.header_rows as u32 - 1;
         let left = self.row_fields.len() as u16;
-        let right = left + self.col_keys.len() as u16;
+        let right = left + self.width() as u16 - 1;
         let bottom = header + 1 + self.row_keys.len() as u32;
         ws.set_column_range_width(0, left - 1, 26.).map_err(error)?;
         ws.set_column_range_width(left, right, 24.).map_err(error)?;
-        let caption = &pivot.measures[0].caption;
         if self.col_fields.is_empty() {
-            ws.write_string_with_format(top, left, caption, highlight)
+            if pivot.measures.len() > 1 {
+                ws.write_string_with_format(top, left, "Values", highlight)
+                    .map_err(error)?;
+            }
+            for (i, measure) in pivot.measures.iter().enumerate() {
+                ws.write_string_with_format(
+                    header,
+                    left + i as u16,
+                    &measure.caption,
+                    highlight,
+                )
                 .map_err(error)?;
+            }
         } else {
-            ws.write_string_with_format(top, 0, caption, highlight)
+            ws.write_string_with_format(top, 0, &pivot.measures[0].caption, highlight)
                 .map_err(error)?;
             for (i, &field) in self.col_fields.iter().enumerate() {
                 ws.write_string_with_format(

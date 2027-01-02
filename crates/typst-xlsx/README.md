@@ -48,6 +48,23 @@ Select the format by extension or with `-f xlsx`. The CLI rejects compiler
 warnings with `--office-strict`. Library users can compile a
 `typst_xlsx::XlsxDocument` and pass it to `typst_xlsx::xlsx`.
 
+## Worksheet images
+
+Use `images` on a sheet to embed PNG or JPEG bytes alongside charts.
+
+```typ
+#excel.workbook(excel.sheet("Report", excel.row("Sales"),
+  images: (excel.image(read("mark.png", encoding: none),
+    at: "F1", width: 48, alt: "Report mark"),),
+))
+```
+
+The top left corner defaults to A1. Set either dimension in pixels to keep
+the aspect ratio, both to stretch, or neither to keep the original size.
+Each displayed dimension must be between 1 and 16,384 pixels. A workbook
+supports up to 128 placements, 64 MiB of image data and 64 million source
+pixels. See `tests/office-code/overview.typ` for a complete report.
+
 ## Editable charts
 
 Add a tuple of charts to the sheet. The original single-range form remains supported. Supply
@@ -175,9 +192,11 @@ Header and footer pictures are unsupported.
     excel.style("C2:C3", (number-format: "0.0%",)),
   ),
   charts: (excel.chart("column", "A2:A3", (
-    excel.series("Revenue", "B2:B3"),
-    excel.series("Rate", "C2:C3", kind: "line", secondary: true),
-  ), at: "E2"),),
+    excel.series("Revenue", "B2:B3", color: rgb("#126686")),
+    excel.series("Rate", "C2:C3", kind: "line", secondary: true,
+      color: "#c85325", data-labels: true),
+  ), at: "E2", legend: "bottom", x-title: "Area",
+     y-title: "Revenue", y2-title: "Rate"),),
 ))
 ```
 
@@ -195,6 +214,14 @@ Native table headers and totals use Excel's own table formatting.
 Keep at least one column series. Line series share the primary axis unless
 `secondary: true` is set. See `tests/office-code/dashboard.typ` for a report
 that computes the ranges from a variable number of data records.
+
+Use `color` on a named series for its fill, line or scatter markers. Supply
+an opaque Typst color or six hexadecimal RGB digits with an optional `#`.
+Set `data-labels: true` to display point values. Set `legend` on the chart
+to `"left"`, `"right"`, `"top"` or `"bottom"`. Use `"none"` to hide it.
+Use `x-title` and `y-title` for horizontal and vertical axes. Pie, doughnut
+and radar charts reject axis titles. The right axis title `y2-title`
+requires a secondary line series.
 
 ## Refreshable pivot tables
 
@@ -250,8 +277,10 @@ record-measure pairs and 500,000 group-measure results.
 For example, `excel.pivot("Summary", source: "Orders", rows: ("Area", "City"),
 columns: ("Year", "Category"), values: "Amount")` creates an editable
 cross-tabulation. Use one to four distinct text fields per axis. Omit
-`columns` for a row hierarchy alone. Multiple row fields or a column axis
-require one measure. A separate report filter is optional. Blank cells
+`columns` to display up to 64 measures side by side for each row group.
+For example, `rows: ("Area", "City"), values: ("Revenue", "Cost")`
+shows both sums for every city within its area. With `columns`, choose
+one measure. A separate report filter is optional. Blank cells
 indicate missing combinations. Grand totals use the original records,
 including when computing averages. Intermediate subtotals are disabled.
 The initial grid is limited to 500,000 cells including headers and totals.

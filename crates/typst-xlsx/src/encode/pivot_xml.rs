@@ -227,9 +227,9 @@ fn table_xml(p: &Pivot, id: usize) -> String {
     let (n, depth, leading, last) = if let Some(m) = &p.matrix {
         (
             m.row_keys.len(),
-            1 + m.col_fields.len(),
+            m.header_rows,
             m.row_fields.len(),
-            m.row_fields.len() + m.col_keys.len(),
+            m.row_fields.len() + m.width() - 1,
         )
     } else {
         (p.groups.len(), if count > 1 { 2 } else { 1 }, 1, count)
@@ -269,23 +269,24 @@ fn table_xml(p: &Pivot, id: usize) -> String {
     xml.push_str("</pivotFields>");
     if let Some(m) = &p.matrix {
         matrix_axis(&mut xml, "row", &m.row_fields, &m.row_keys);
-        matrix_axis(&mut xml, "col", &m.col_fields, &m.col_keys);
     } else {
         write!(xml,r#"<rowFields count="1"><field x="{rows}"/></rowFields><rowItems count="{}">"#,n+1).unwrap();
         for i in 0..n {
             write!(xml, r#"<i><x v="{i}"/></i>"#).unwrap();
         }
         xml.push_str(r#"<i t="grand"><x/></i></rowItems>"#);
-        if count > 1 {
-            // -2 is the reserved field index for Excel's Values axis.
-            write!(xml, r#"<colFields count="1"><field x="-2"/></colFields><colItems count="{count}">"#).unwrap();
-            for i in 0..count {
-                write!(xml, r#"<i i="{i}"><x v="{i}"/></i>"#).unwrap();
-            }
-            xml.push_str("</colItems>");
-        } else {
-            xml.push_str(r#"<colItems count="1"><i/></colItems>"#);
+    }
+    if count > 1 {
+        // -2 is the reserved field index for Excel's Values axis.
+        write!(xml, r#"<colFields count="1"><field x="-2"/></colFields><colItems count="{count}">"#).unwrap();
+        for i in 0..count {
+            write!(xml, r#"<i i="{i}"><x v="{i}"/></i>"#).unwrap();
         }
+        xml.push_str("</colItems>");
+    } else if let Some(m) = &p.matrix {
+        matrix_axis(&mut xml, "col", &m.col_fields, &m.col_keys);
+    } else {
+        xml.push_str(r#"<colItems count="1"><i/></colItems>"#);
     }
     if let Some(index) = p.filter {
         write!(

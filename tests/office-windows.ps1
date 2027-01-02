@@ -7,11 +7,21 @@ try {
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $word.AutomationSecurity = 3
-    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections','captions','memo','columns') {
+    foreach ($name in 'office','graphics','math','math-extended','table-header','fields','branded','review','sections','captions','memo','columns','chapters') {
         $path = Join-Path $Directory "$name.docx"
         $doc = $word.Documents.Open($path, $false, $true, $false)
         try {
             $doc.Repaginate()
+            if ($name -eq 'chapters') {
+                $first = $doc.Sections.Item(1).Footers.Item(1)
+                $second = $doc.Sections.Item(2).Footers.Item(1)
+                $null = $first.Range.Fields.Update()
+                $null = $second.Range.Fields.Update()
+                if ($doc.Sections.Count -ne 3 -or $first.Range.Text.Trim() -cne 'i' -or
+                    $second.Range.Text.Trim() -ne '1' -or !$second.PageNumbers.RestartNumberingAtSection -or
+                    $doc.Sections.Item(2).PageSetup.SectionStart -ne 2 -or
+                    $doc.Sections.Item(3).PageSetup.SectionStart -ne 0) { throw 'Incorrect chapter pagination' }
+            }
             $pages = $doc.ComputeStatistics(2)
             $summary = [ordered]@{
                 file=$name; word=$word.Version; mode=$doc.CompatibilityMode; pages=$pages; tables=$doc.Tables.Count
@@ -325,5 +335,26 @@ try {
             throw 'Matrix refresh failed'
         }
         [ordered]@{file='matrix';rows=2;columns=2;total=75;refreshed=85;note=$true;link=$true} | ConvertTo-Json -Compress
+    } finally { $book.Close($false) }
+    $book = $excel.Workbooks.Open((Join-Path $Directory 'overview.xlsx'), 0, $true)
+    try {
+        $source = $book.Worksheets.Item(1)
+        $sheet = $book.Worksheets.Item(2)
+        $pivot = $sheet.PivotTables().Item(1)
+        $chart = $source.ChartObjects(1).Chart
+        $pic = $source.Pictures(1)
+        if ($pic.Width -ne 36 -or $pic.TopLeftCell.Address() -ne '$F$1' -or
+            $chart.Legend.Position -ne -4107 -or !$chart.SeriesCollection(1).HasDataLabels -or
+            $chart.Axes(1,1).AxisTitle.Text -ne 'City' -or $chart.Axes(2,1).AxisTitle.Text -ne 'Sales' -or
+            $chart.Axes(2,2).AxisTitle.Text -ne 'Cost') { throw 'Incorrect overview picture or chart' }
+        if ($pivot.DataFields().Count -ne 3 -or $pivot.RowFields().Count -ne 2 -or
+            $sheet.Range('C6').Value2 -ne 200 -or $sheet.Range('D6').Value2 -ne 50 -or
+            $sheet.Range('E6').Value2 -ne 114) { throw 'Incorrect overview pivot' }
+        $source.Range('C2').Value2 = 80.0
+        if (!$pivot.RefreshTable() -or $sheet.Range('C6').Value2 -ne 240 -or
+            $sheet.Range('D6').Value2 -ne 60 -or $sheet.Range('E6').Value2 -ne 114) {
+            throw 'Overview pivot refresh failed'
+        }
+        [ordered]@{file='overview';measures=3;rows=2;total=200;refreshed=240;mean=60} | ConvertTo-Json -Compress
     } finally { $book.Close($false) }
 } finally { $excel.Quit() }

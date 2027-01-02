@@ -30,7 +30,9 @@ pub struct TemplateElem {
 /// Start a Word section at the next top-level content. Other formats ignore
 /// this directive. Regular headers, footers, and numbering come from @page.
 /// Use `auto` to inherit the regular content or `none` to leave a slot empty.
-/// Each call resets all four overrides. No page break is needed before it.
+/// Each call resets all overrides. No page break is needed before it.
+/// Use `#docx.section(page-start: 1, page-format: "lower-roman")` to
+/// restart numbering in Roman numerals.
 #[elem(since = "unreleased")]
 pub struct SectionElem {
     /// Header for the first page of this section.
@@ -41,6 +43,41 @@ pub struct SectionElem {
     pub even_header: Smart<Option<Content>>,
     /// Footer for even pages in this section.
     pub even_footer: Smart<Option<Content>>,
+    /// Where to begin this section. By default Word starts a new page.
+    pub start: Option<SectionStart>,
+    /// Restart the page counter at this value (0 to 32767). Omit to continue.
+    pub page_start: Option<usize>,
+    /// Override the current page number format. To display a page number,
+    /// also configure `page(numbering: "1")`.
+    pub page_format: Option<PageNumberFormat>,
+}
+
+/// Where Word begins a section.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Cast)]
+pub enum SectionStart {
+    /// Start on the next page.
+    NextPage,
+    /// Start on the next odd page.
+    OddPage,
+    /// Start on the next even page.
+    EvenPage,
+    /// Continue on the same page if the page layout permits.
+    Continuous,
+}
+
+/// Native Word page number formats.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Cast)]
+pub enum PageNumberFormat {
+    /// Decimal numbers (1, 2, 3).
+    Decimal,
+    /// Lowercase Roman numerals (i, ii, iii).
+    LowerRoman,
+    /// Uppercase Roman numerals (I, II, III).
+    UpperRoman,
+    /// Lowercase letters (a, b, c).
+    LowerLetter,
+    /// Uppercase letters (A, B, C).
+    UpperLetter,
 }
 
 /// Apply a Word paragraph style to one or more paragraphs.

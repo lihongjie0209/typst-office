@@ -1,5 +1,6 @@
 //! Page geometry, resolved independently of Word's pagination.
 use typst_library::diag::{SourceResult, bail};
+use typst_library::docx::{PageNumberFormat, SectionStart};
 use typst_library::foundations::{Resolve, Smart, StyleChain};
 use typst_library::layout::{
     Abs, ColumnsElem, Length, PageElem, Paper, Rel, Sides, Size,
@@ -14,6 +15,9 @@ pub(crate) struct Page {
     columns: usize,
     gutter: Abs,
     separator: bool,
+    pub start: Option<SectionStart>,
+    pub page_start: Option<usize>,
+    pub page_format: Option<PageNumberFormat>,
     pub running: [Option<usize>; 6],
     pub title_page: bool,
     pub even_pages: bool,
@@ -54,6 +58,9 @@ impl Page {
             columns,
             gutter,
             separator: columns > 1 && styles.get_ref(ColumnsElem::separator).is_some(),
+            start: None,
+            page_start: None,
+            page_format: None,
             running: [None; 6],
             title_page: false,
             even_pages: false,
@@ -113,6 +120,19 @@ impl Page {
         let twips = |len: Abs| (len.to_pt() * 20.).round() as u32;
         w.start_element("w:sectPr");
         crate::encode::running::references(w, self.running);
+        if let Some(start) = self.start {
+            w.start_element("w:type");
+            w.write_attribute(
+                "w:val",
+                match start {
+                    SectionStart::NextPage => "nextPage",
+                    SectionStart::OddPage => "oddPage",
+                    SectionStart::EvenPage => "evenPage",
+                    SectionStart::Continuous => "continuous",
+                },
+            );
+            w.end_element();
+        }
         w.start_element("w:pgSz");
         w.write_attribute("w:w", &twips(self.size.x));
         w.write_attribute("w:h", &twips(self.size.y));
@@ -129,6 +149,25 @@ impl Page {
         w.write_attribute("w:footer", &(twips(self.margin.bottom) / 2));
         w.write_attribute("w:gutter", "0");
         w.end_element();
+        if self.page_format.is_some() || self.page_start.is_some() {
+            w.start_element("w:pgNumType");
+            if let Some(format) = self.page_format {
+                w.write_attribute(
+                    "w:fmt",
+                    match format {
+                        PageNumberFormat::Decimal => "decimal",
+                        PageNumberFormat::LowerRoman => "lowerRoman",
+                        PageNumberFormat::UpperRoman => "upperRoman",
+                        PageNumberFormat::LowerLetter => "lowerLetter",
+                        PageNumberFormat::UpperLetter => "upperLetter",
+                    },
+                );
+            }
+            if let Some(start) = self.page_start {
+                w.write_attribute("w:start", &start);
+            }
+            w.end_element();
+        }
         if self.columns > 1 {
             w.start_element("w:cols");
             w.write_attribute("w:num", &self.columns);

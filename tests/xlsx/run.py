@@ -1,5 +1,6 @@
 """Run with python3 tests/xlsx/run.py target/debug/typst after building the CLI."""
 
+from base64 import b64decode
 from datetime import date
 import hashlib
 import io
@@ -20,6 +21,10 @@ SALES = HERE / "sales.typ"
 X = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 SIMPLE = '#excel.workbook(excel.sheet("Test", excel.row("a", 2)))'
+PNG = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAACklEQVQI12NoAAAAggCB3UNq9AAA"
+    "AABJRU5ErkJggg=="
+)
 TABLE_FUNCTION = """#let report(name, anchor) = excel.table(
   name: name, at: anchor, data: ((region: "West", amount: 12),),
   columns: ((key: "region"), (key: "amount", title: "Revenue", total: "sum")),
@@ -123,10 +128,10 @@ class Package:
         strings = self.parts.get("xl/sharedStrings.xml", [])
         self.strings = ["".join(s.itertext()) for s in strings]
 
-    def related(self, path, link, kind):
+    def related(self, path, link, kind, attr="id"):
         base, name = posixpath.split(path)
         rels = self.parts[f"{base}/_rels/{name}.rels"]
-        rel, = [r for r in rels if r.get("Id") == link.attrib[R + "id"]]
+        rel, = [r for r in rels if r.get("Id") == link.attrib[R + attr]]
         if not rel.attrib["Type"].endswith("/" + kind) or rel.get("TargetMode") == "External":
             raise AssertionError(f"invalid {kind} relationship for {path}")
         return posixpath.normpath(posixpath.join(base, rel.attrib["Target"])).lstrip("/")
@@ -314,6 +319,66 @@ class XlsxTests(unittest.TestCase):
         for prop in ['note: "Text"', 'link: "https://example.org/"']:
             with self.subTest(prop=prop):
                 self.reject(f'#excel.workbook(excel.sheet("T", styles: (excel.style("A1", ({prop},)),)))')
+
+    def test_embedded_png_and_jpeg_share_drawing_with_chart(self):
+        jpeg = b64decode(
+            "/9j/4AAQSkZJRgABAQAAAAAAAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkI"
+            "CQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAABAAEBAREA/8QAFAABAAAAAAAA"
+            "AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+        )
+        src = COMBO.replace("charts:", f"""images: (
+    excel.image(bytes({tuple(PNG)}), at: "B2", width: 120, height: 80, alt: "A & B"),
+    excel.image(bytes({tuple(jpeg)})),
+  ), charts:""")
+        data = cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src)
+        book = Package(data)
+        drawing, = book.sheets["Sales"].iter(X + "drawing")
+        path = book.related("xl/worksheets/sheet1.xml", drawing, "drawing")
+        xdr = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
+        a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+        chart, = book.parts[path].iter("{http://schemas.openxmlformats.org/drawingml/2006/chart}chart")
+        self.assertIn(book.related(path, chart, "chart"), book.parts)
+        found = {}
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for anchor in book.parts[path]:
+                pic = anchor.find(xdr + "pic")
+                if pic is None:
+                    continue
+                origin = anchor.find(xdr + "from")
+                pos = tuple(int(origin.findtext(xdr + axis)) for axis in ("col", "row"))
+                blip = pic.find(f"{xdr}blipFill/{a}blip")
+                target = book.related(path, blip, "image", attr="embed")
+                alt = pic.find(f"{xdr}nvPicPr/{xdr}cNvPr").get("descr", "")
+                found[pos] = archive.read(target), alt
+                if pos == (1, 1):
+                    extent = pic.find(f"{xdr}spPr/{a}xfrm/{a}ext")
+                    self.assertEqual(int(extent.get("cx")), 120 * 9525)
+                    self.assertEqual(int(extent.get("cy")), 80 * 9525)
+        self.assertEqual(found, {(0, 0): (jpeg, ""), (1, 1): (PNG, "A & B")})
+
+    def test_single_dimension_preserves_image_aspect_ratio(self):
+        src = f"""#let logo = bytes({tuple(PNG)})
+#excel.workbook(excel.sheet("T", images: (
+  excel.image(logo, width: 31),
+  excel.image(logo, height: 47, at: "B2"),
+)))"""
+        book = Package(cli("compile", "-f", "xlsx", "-", "-", source=src))
+        drawing = book.parts["xl/drawings/drawing1.xml"]
+        extents = drawing.findall(".//{*}pic/{*}spPr/{*}xfrm/{*}ext")
+        self.assertCountEqual([(int(e.get("cx")), int(e.get("cy"))) for e in extents],
+                              [(31 * 9525, 31 * 9525), (47 * 9525, 47 * 9525)])
+
+    def test_invalid_worksheet_images(self):
+        for args in ['at: "A0"', 'at: "XFE1"', 'at: "B2:C3"', 'width: 0', 'height: -1',
+                     'width: 2.5', 'width: 16385', 'at: "XFD1", width: 120',
+                     'at: "A1048576", height: 80', 'alt: "A" * 256']:
+            with self.subTest(args=args):
+                self.reject(f'#excel.workbook(excel.sheet("T", images: ('
+                            f'excel.image(bytes({tuple(PNG)}), {args}),)))')
+        self.reject('#excel.workbook(excel.sheet("T", images: (excel.image(bytes("bad")),)))')
+        self.reject(f"""#let logo = bytes({tuple(PNG)})
+#excel.workbook(excel.sheet("T", images: (excel.image(logo), excel.image(logo, at: "$A$1"))))""",
+                    "duplicate image anchor")
 
     def test_native_chart_types_anchors_and_series(self):
         book = Package(cli("compile", "-f", "xlsx", HERE / "charts.typ", "-"))
@@ -580,6 +645,40 @@ class XlsxTests(unittest.TestCase):
         self.assertEqual([float(cells[f"C{i}"].findtext(X + "v")) for i in range(4, 8)],
                          [20, 40, 50, 30])
 
+    def test_nested_row_pivot_with_multiple_measures(self):
+        src = MATRIX_PIVOT.replace('columns: ("quarter", "channel"),', "").replace(
+            'values: "amount", aggregate: "average"',
+            'values: ("amount", (field: "amount", aggregate: "average", title: "Mean"))')
+        for filtered in [True, False]:
+            with self.subTest(filtered=filtered):
+                source = src if filtered else src.replace('filter: "rep",', "")
+                book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=source))
+                table = book.parts["xl/pivotTables/pivotTable1.xml"]
+                cells = book.cells("Summary")
+                top = 3 if filtered else 1
+                self.assertEqual(book.string(cells[f"C{top}"]), "Values")
+                self.assertEqual([book.string(cells[f"{col}{top+1}"]) for col in "ABCD"],
+                                 ["region", "product", "Sum of amount", "Mean"])
+                self.assertEqual(book.string(cells[f"A{top+5}"]), "Grand Total")
+                for i, expected in enumerate([(60, 20), (40, 40), (50, 50), (150, 30)], top + 2):
+                    self.assertEqual(tuple(float(cells[f"{c}{i}"].findtext(X + "v")) for c in "CD"),
+                                     expected)
+                location = table.find(X + "location")
+                self.assertEqual(location.get("ref"), f"A{top}:D{top+5}")
+                self.assertEqual(location.get("firstDataCol"), "2")
+                self.assertEqual(location.get("firstDataRow"), "2")
+                self.assertEqual([f.get("x") for f in table.find(X + "rowFields")], ["0", "1"])
+                self.assertEqual([f.get("x") for f in table.find(X + "colFields")], ["-2"])
+                self.assertEqual([(f.get("fld"), f.get("subtotal", "sum"))
+                                  for f in table.iter(X + "dataField")],
+                                 [("4", "sum"), ("4", "average")])
+                self.assertEqual(table.find(X + "pageFields") is not None, filtered)
+
+    def test_pivot_column_axis_still_requires_one_measure(self):
+        src = MATRIX_PIVOT.replace('values: "amount"',
+                                   'values: ("amount", (field: "amount", aggregate: "sum"))')
+        self.reject(src, "single measure")
+
     def test_invalid_pivot_axes(self):
         for key, invalid in [
             ('rows: ("region", "product")', 'rows: ()'),
@@ -589,7 +688,6 @@ class XlsxTests(unittest.TestCase):
             ('columns: ("quarter", "channel")', 'columns: "missing"'),
             ('columns: ("quarter", "channel")', 'columns: "amount"'),
             ('columns: ("quarter", "channel")', 'columns: ("quarter", "quarter")'),
-            ('values: "amount"', 'values: ("amount", (field: "amount", aggregate: "sum"))'),
             ('channel: channel', 'channel: 1'),
         ]:
             with self.subTest(invalid=invalid):
@@ -769,6 +867,50 @@ class XlsxTests(unittest.TestCase):
                     series, = shape.findall(c + "ser")
                     self.assertEqual(series.findtext(f"{c}val//{c}f"), f"Sales!${col}$2:${col}$3")
                 self.assertEqual(used, axes)
+
+    def test_combo_chart_colors_labels_legend_and_axis_titles(self):
+        src = COMBO.replace('"B2:B3"', '"B2:B3", color: rgb("#126686"), data-labels: true')
+        src = src.replace('secondary: true', 'secondary: true, color: "DC4821", data-labels: true')
+        src = src.replace('at: "E2"', 'at: "E2", legend: "bottom", x-title: "Quarter", '
+                          'y-title: "Amount", y2-title: "Ratio"')
+        book = Package(cli("compile", "--office-strict", "-f", "xlsx", "-", "-", source=src))
+        c = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+        a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+        chart = book.parts["xl/charts/chart1.xml"]
+        self.assertEqual(chart.find(f".//{c}legend/{c}legendPos").get("val"), "b")
+        plot = chart.find(f".//{c}plotArea")
+        titles = {}
+        for tag in ["catAx", "valAx"]:
+            for axis in plot.findall(c + tag):
+                title = axis.find(c + "title")
+                if title is not None:
+                    titles[axis.find(c + "axId").get("val")] = "".join(
+                        t.text for t in title.iter(a + "t"))
+        self.assertCountEqual(titles.values(), ["Quarter", "Amount", "Ratio"])
+        for tag, color, label in [("barChart", "126686", "Amount"), ("lineChart", "DC4821", "Ratio")]:
+            group, = [g for g in plot.findall(c + tag) if g.find(c + "ser") is not None]
+            series = group.find(c + "ser")
+            self.assertEqual(series.find(f"{c}spPr//{a}srgbClr").get("val").upper(), color)
+            self.assertEqual(series.find(f"{c}dLbls/{c}showVal").get("val"), "1")
+            self.assertIn(label, [titles.get(ax.get("val")) for ax in group.findall(c + "axId")])
+
+    def test_chart_legend_can_be_hidden(self):
+        src = COMBO.replace('at: "E2"', 'at: "E2", legend: "none"')
+        book = Package(cli("compile", "-f", "xlsx", "-", "-", source=src))
+        self.assertIsNone(book.parts["xl/charts/chart1.xml"].find(".//{*}legend"))
+
+    def test_invalid_chart_appearance(self):
+        for src in [
+            COMBO.replace('at: "E2"', 'at: "E2", legend: "diagonal"'),
+            COMBO.replace('"B2:B3"', '"B2:B3", color: "12345Z"'),
+            COMBO.replace('"B2:B3"', '"B2:B3", color: rgb("#01234580")'),
+            COMBO.replace("secondary: true", "secondary: false").replace(
+                'at: "E2"', 'at: "E2", y2-title: "Ratio"'),
+            '#excel.workbook(excel.sheet("S", excel.row("A", 1), excel.row("B", 2), '
+            'charts: (excel.chart("pie", "A1:A2", "B1:B2", at: "D1", x-title: "X"),)))',
+        ]:
+            with self.subTest(source=src):
+                self.reject(src)
 
     def test_invalid_combo_series(self):
         for original, replacement in [

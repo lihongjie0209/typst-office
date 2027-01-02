@@ -1018,6 +1018,64 @@ Body""")
                 self.assertEqual(list(field_names(refs["default"])), ["PAGE", "NUMPAGES"])
         self.assertEqual(text(doc), "Body")
 
+    def test_section_page_numbers_and_start_modes(self):
+        parts = self.export("""#set page(numbering: "1")
+#docx.section(page-start: 1, page-format: "lower-roman")
+Preface
+#docx.section(page-start: 7, page-format: "decimal", start: "odd-page")
+Body
+#docx.section(page-start: 2, page-format: "upper-letter", start: "even-page")
+Annex
+#docx.section(page-format: "lower-letter", start: "continuous")
+Continuation""")
+        sections = list(parts["word/document.xml"].iter(W + "sectPr"))
+        self.assertEqual(len(sections), 4)
+        for section, (start, fmt, mode) in zip(sections, [
+            ("1", "lowerRoman", None), ("7", "decimal", "oddPage"),
+            ("2", "upperLetter", "evenPage"), (None, "lowerLetter", "continuous"),
+        ]):
+            numbering = section.find(W + "pgNumType")
+            self.assertEqual(numbering.get(W + "start"), start)
+            self.assertEqual(numbering.get(W + "fmt"), fmt)
+            if mode is not None:
+                self.assertEqual(section.find(W + "type").get(W + "val"), mode)
+            footer = self.running(parts, section, "footer")
+            self.assertIn("PAGE", field_names(footer))
+
+    def test_section_numbering_boundaries_and_reset(self):
+        src = """#docx.section(page-start: 0, page-format: "upper-roman")
+Front matter
+#docx.section(page-start: 32767, start: "next-page")
+Last
+#docx.section()
+Reset"""
+        doc = self.export(src)["word/document.xml"]
+        first, last, reset = doc.iter(W + "sectPr")
+        self.assertEqual(first.find(W + "pgNumType").get(W + "start"), "0")
+        self.assertEqual(first.find(W + "pgNumType").get(W + "fmt"), "upperRoman")
+        self.assertEqual(last.find(W + "pgNumType").get(W + "start"), "32767")
+        self.assertEqual(last.find(W + "type").get(W + "val"), "nextPage")
+        self.assertIsNone(reset.find(W + "pgNumType"))
+        self.assertTrue(self.cli("compile", "-f", "pdf", "-", "-", source=src).startswith(b"%PDF-"))
+
+    def test_geometry_change_does_not_restart_section_numbering(self):
+        doc = self.export("""#docx.section(page-start: 5, page-format: "lower-roman")
+First
+#set page(margin: 12pt)
+Second""")["word/document.xml"]
+        first, second = doc.iter(W + "sectPr")
+        self.assertEqual(first.find(W + "pgNumType").get(W + "start"), "5")
+        self.assertIsNone(second.find(W + "pgNumType").get(W + "start"))
+        self.assertEqual(second.find(W + "pgNumType").get(W + "fmt"), "lowerRoman")
+
+    def test_invalid_section_settings(self):
+        for option in ['page-start: -1', 'page-start: 32768', 'page-format: "unknown"',
+                       'start: "unknown"']:
+            with self.subTest(option=option):
+                data = self.cli("compile", "-f", "docx", "-", "-",
+                                source=f"#docx.section({option})\nBody", error="error:")
+                self.assertEqual(data, b"")
+
     def test_reset_section_does_not_inherit_even_header(self):
         parts = self.export("""#set page(header: [Standard])
 #docx.section(first-header: [Cover], even-header: [Even])

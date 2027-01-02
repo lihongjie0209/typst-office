@@ -13,6 +13,7 @@ keywords = { workspace = true }
 readme = "README.md"
 
 [dependencies]
+image = { workspace = true }
 typst-library = { workspace = true }
 typst-syntax = { workspace = true }
 rust_xlsxwriter = { workspace = true }

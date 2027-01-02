@@ -3777,6 +3777,7 @@ dependencies = [
 name = "typst-xlsx"
 version = "0.15.1"
 dependencies = [
+ "image",
  "rust_xlsxwriter",
  "typst-library",
  "typst-syntax",

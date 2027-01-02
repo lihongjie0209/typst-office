@@ -4,7 +4,7 @@ use comemo::Track;
 use typst_library::World;
 use typst_library::diag::{At, SourceResult, bail, warning};
 use typst_library::docx::{
-    DocxFloatElem, DocxTextboxElem, SectionElem, StyleElem, TemplateElem,
+    DocxFloatElem, DocxTextboxElem, SectionElem, SectionStart, StyleElem, TemplateElem,
 };
 use typst_library::engine::Engine;
 use typst_library::format::DocumentFormatOptions;
@@ -126,7 +126,7 @@ impl Converter<'_, '_> {
                 if !root {
                     bail!(child.span(), "use docx.section at the document root");
                 }
-                sections.configure(section, styles);
+                sections.configure(section, styles)?;
                 return Ok(());
             }
             if let Some(template) = child.to_packed::<TemplateElem>() {
@@ -144,8 +144,9 @@ impl Converter<'_, '_> {
                 && let Some(section) =
                     sections.start(self.engine, styles, child.span())?
             {
-                // A Word next-page section break already advances the page.
+                // Only continuous sections need a separate hard break.
                 if let Some(index) = out.iter().rposition(|n| !matches!(n, Node::Tag(_)))
+                    && !matches!(&section, Node::Page(s) if s.page.start == Some(SectionStart::Continuous))
                     && matches!(out[index], Node::Pagebreak)
                     && out[..index].iter().any(|n| matches!(n, Node::Page(_)))
                 {

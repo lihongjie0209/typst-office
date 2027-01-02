@@ -1,7 +1,7 @@
 //! Per-section running text. Word paginates the document, so the two counter
 //! slots of a page numbering pattern must remain live Word fields.
-use typst_library::diag::{SourceResult, warning};
-use typst_library::docx::SectionElem;
+use typst_library::diag::{SourceResult, bail, warning};
+use typst_library::docx::{PageNumberFormat, SectionElem, SectionStart};
 use typst_library::engine::Engine;
 use typst_library::foundations::{
     Content, Packed, Resolve, SequenceElem, Smart, StyleChain, StyledElem,
@@ -33,7 +33,7 @@ pub(crate) struct Section {
 enum Source {
     Blank,
     Text(Content),
-    Number(Numbering, FixedAlignment),
+    Number(Numbering, FixedAlignment, bool),
 }
 
 #[derive(Default)]
@@ -42,6 +42,9 @@ pub(crate) struct Sections {
     ids: [usize; 2],
     overrides: [Smart<Option<Content>>; 4],
     explicit: bool,
+    start: Option<SectionStart>,
+    page_start: Option<usize>,
+    page_format: Option<PageNumberFormat>,
     even_pages: bool,
 }
 
@@ -58,7 +61,17 @@ impl Sections {
         Self { even_pages, ..Self::default() }
     }
 
-    pub fn configure(&mut self, section: &Packed<SectionElem>, styles: StyleChain) {
+    pub fn configure(
+        &mut self,
+        section: &Packed<SectionElem>,
+        styles: StyleChain,
+    ) -> SourceResult<()> {
+        self.start = section.start.get(styles);
+        self.page_start = section.page_start.get(styles);
+        if self.page_start.is_some_and(|n| n > 0x7FFF) {
+            bail!(section.span(), "DOCX page-start must be between 0 and 32767");
+        }
+        self.page_format = section.page_format.get(styles);
         self.overrides = [
             section.first_header.get_cloned(styles),
             section.first_footer.get_cloned(styles),
@@ -66,6 +79,7 @@ impl Sections {
             section.even_footer.get_cloned(styles),
         ];
         self.explicit = true;
+        Ok(())
     }
 
     pub fn start(
@@ -75,6 +89,7 @@ impl Sections {
         span: Span,
     ) -> SourceResult<Option<Node>> {
         let mut page = Page::new(styles);
+        page.page_format = self.page_format;
         let align = styles.get(PageElem::number_align);
         let at_top = matches!(align.y(), Some(OuterVAlignment::Top));
         let source = |text: &Smart<Option<Content>>, top: bool| match text {
@@ -82,7 +97,7 @@ impl Sections {
             Smart::Auto if top == at_top => {
                 let numbering = styles.get_cloned(PageElem::numbering)?;
                 let horizontal = align.x().unwrap_or_default().resolve(styles);
-                Some(Source::Number(numbering, horizontal))
+                Some(Source::Number(numbering, horizontal, self.page_format.is_some()))
             }
             Smart::Auto => None,
         };
@@ -138,8 +153,12 @@ impl Sections {
             page.running[i] = Some(self.ids[kind]);
             Some(render(engine, span, kind, after))
         });
-        let output = Section { page, parts };
+        // Restart and break type apply only once. Geometry changes within
+        // this section retain the number format and continue counting.
         self.previous = Some((page, sources));
+        page.start = self.start.take();
+        page.page_start = self.page_start.take();
+        let output = Section { page, parts };
         Ok(Some(Node::Page(Box::new(output))))
     }
 }
@@ -192,11 +211,14 @@ fn render(engine: &mut Engine, span: Span, i: usize, source: Option<&Source>) ->
             }
             text(&mut w, engine, body, &normal, 0);
         }
-        Some(Source::Number(Numbering::Pattern(pattern), align)) => {
+        Some(Source::Number(Numbering::Pattern(pattern), align, native_format)) => {
             alignment(&mut w, *align);
             for (index, (prefix, system)) in pattern.pieces.iter().take(2).enumerate() {
                 run(&mut w, prefix, &normal, false);
                 let format = match system.shorthand() {
+                    // Let the PAGE field inherit the section format. The
+                    // total number of pages still follows the second pattern.
+                    _ if index == 0 && *native_format => "",
                     Some("1") => "",
                     Some("i") => " \\* roman",
                     Some("I") => " \\* ROMAN",
@@ -211,7 +233,7 @@ fn render(engine: &mut Engine, span: Span, i: usize, source: Option<&Source>) ->
             }
             run(&mut w, &pattern.suffix, &normal, false);
         }
-        Some(Source::Number(Numbering::Func(_), _)) => {
+        Some(Source::Number(Numbering::Func(_), _, _)) => {
             engine.sink.warn(warning!(span, "custom page numbering functions are unsupported in DOCX"; hint: "use a page numbering pattern such as \"1 / 1\""));
         }
         Some(Source::Blank) | None => {}

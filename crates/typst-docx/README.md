@@ -108,8 +108,30 @@ Use `docx.section` at the document root. The next top-level content starts
 a section. All four slots (first and even headers and footers) default
 to `auto`, which copies the regular header or footer, including live page
 numbers. Use `none` for a blank slot. A new call resets all overrides.
-An adjacent hard page break before a section is folded into the section
-break. Other output formats ignore the section directive.
+Other output formats ignore the section directive.
+
+```typ
+#set page(numbering: "1 / 1")
+#docx.section(page-start: 1, page-format: "lower-roman")
+= Preface
+#docx.section(start: "odd-page", page-start: 1, page-format: "decimal")
+= Chapter One
+#docx.section(start: "continuous")
+#set page(columns: 2)
+Two columns begin here.
+```
+
+`start` accepts `"next-page"` (default), `"odd-page"`, `"even-page"`, or
+`"continuous"`. Only continuous sections preserve a preceding hard page
+break. Word may still move a continuous section to another page when the
+paper size or orientation changes.
+
+`page-start` restarts numbering at an integer from 0 through 32767.
+Omit it to continue counting. `page-format` accepts `"decimal"`,
+`"lower-roman"`, `"upper-roman"`, `"lower-letter"`, or `"upper-letter"`.
+It overrides the current page field only. The total page field still uses
+the second part of the numbering pattern. These native Word settings do
+not add a visible page number unless page numbering is enabled.
 
 Use `#set docx.par(line: 24pt)` for a document default or wrap body
 paragraphs to change only a specific passage. An explicit line height is

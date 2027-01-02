@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copytree("tests/openxml", package / "openxml",
                     ignore=shutil.ignore_patterns("bin", "obj", ".gitignore"))
     for ext, fixtures in (("docx", ("office", "study", "math", "math-extended",
-                                    "table-header", "graphics", "fields", "sections", "captions", "columns")),
+                                    "table-header", "graphics", "fields", "sections", "captions", "columns", "chapters")),
                           ("xlsx", ("sales", "types", "charts", "enterprise", "rules", "chart-gallery", "matrix"))):
         for fixture in fixtures:
             source = Path("tests") / ext / (fixture + ".typ")
@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([binary, "compile", "mark.typ", "mark.png"], cwd=package, check=True)
     (package / "mark.png").chmod(0o644)
     reports = (("review", "docx"), ("ledger", "xlsx"), ("dashboard", "xlsx"),
-               ("analysis", "xlsx"), ("memo", "docx"), ("metrics", "xlsx"))
+               ("analysis", "xlsx"), ("memo", "docx"), ("metrics", "xlsx"), ("overview", "xlsx"))
     for example, ext in reports:
         subprocess.run([binary, "compile", "--office-strict", example + ".typ",
                         example + "." + ext], cwd=package, check=True)
@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.unpack_archive(archive, extracted)
     root = extracted / name
     for example, ext in (("office", "docx"), ("branded", "docx"), ("enterprise", "xlsx"),
-                         ("columns", "docx"), ("matrix", "xlsx"), *reports):
+                         ("columns", "docx"), ("chapters", "docx"), ("matrix", "xlsx"), *reports):
         subprocess.run([root / binary.name, "compile", "--office-strict",
                         example + ".typ", "check." + ext], cwd=root, check=True)
         if (root / ("check." + ext)).read_bytes() != (root / (example + "." + ext)).read_bytes():

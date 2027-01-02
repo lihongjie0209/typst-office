@@ -6,7 +6,7 @@ at runtime. Use Rust 1.96 or newer.
 
 ```toml
 [dependencies]
-typst-office = "0.2"
+typst-office = "0.3"
 ```
 
 ```rust
@@ -34,6 +34,10 @@ Use `compile` to inspect warnings before saving output. For XLSX supply a
 single `excel.workbook` as the document body. See the
 [Word](https://github.com/lihongjie0209/typst-office/tree/main/tests/docx)
 and [Excel](https://github.com/lihongjie0209/typst-office/tree/main/tests/xlsx) examples.
+
+Version 0.3 adds [Word section breaks and page numbering](https://github.com/lihongjie0209/typst-office/blob/main/tests/docx/chapters.typ)
+and [Excel images, chart styling and grouped pivot measures](https://github.com/lihongjie0209/typst-office/blob/main/tests/office-code/overview.typ).
+Supply `mark.png` through the project root or `add_file` for the workbook example.
 
 ## Binding application data
 
@@ -103,7 +107,7 @@ Use trusted sources or isolate compilation and impose external resource limits.
 
 This SDK uses the registry release of Krilla. Interactive PDF form fields
 produce an error and PDF version ID metadata is omitted. Word can reflow
-pages. Text boxes have fixed heights. Multi-axis Excel pivots take one measure.
+pages. Text boxes have fixed heights. Excel pivots with a column axis take one measure.
 
-The compiler is based on Typst Office v0.15.1-office.3. Its private implementation
+The compiler is based on the Typst Office fork of Typst 0.15.1. Its private implementation
 crates use exact matching versions. Depend only on `typst-office` in applications.
