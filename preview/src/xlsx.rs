@@ -69,7 +69,7 @@ pub fn delta(old: &[u8], new: &[u8]) -> Option<Vec<Value>> {
     Some(patch.inputs)
 }
 
-fn unpack(bytes: &[u8]) -> Option<Parts> {
+pub(crate) fn unpack(bytes: &[u8]) -> Option<Parts> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -96,12 +96,12 @@ fn unpack(bytes: &[u8]) -> Option<Parts> {
     Some(parts)
 }
 
-fn parse(xml: &str) -> Option<Document<'_>> {
+pub(crate) fn parse(xml: &str) -> Option<Document<'_>> {
     let options = ParsingOptions { nodes_limit: 200_000, ..Default::default() };
     Document::parse_with_options(xml, options).ok()
 }
 
-fn worksheets(parts: &Parts) -> Option<(Vec<String>, HashSet<String>)> {
+pub(crate) fn worksheets(parts: &Parts) -> Option<(Vec<String>, HashSet<String>)> {
     let book = parse(parts.get("xl/workbook.xml")?)?;
     let rels = parse(parts.get("xl/_rels/workbook.xml.rels")?)?;
     let mut paths = vec![];
@@ -186,39 +186,24 @@ fn diff_sheet(
         return None;
     }
 
-    // Formula text, position and attributes must match byte-for-byte. Only
-    // plain local A1 expressions can use OpenCalc's kept dependency graph.
-    for f in left.descendants().filter(|n| n.has_tag_name("f")) {
-        let cell = f.parent_element()?;
-        let expression = f.text()?;
-        let upper = expression.to_ascii_uppercase();
-        if !cell.has_tag_name("c")
-            || cell.first_element_child()? != f
-            || f.attributes().next().is_some()
-            || f.children().count() != 1
-            || !matches!(cell.attribute("t").unwrap_or("n"), "n" | "str" | "b")
-            || formula::validate(expression, sheets).is_err()
-            || upper.contains("NOW(")
-            || upper.contains("TODAY(")
-        {
-            return None;
-        }
-    }
-    // Compare all XML outside value text verbatim. This preserves references,
-    // styles, types, row/column layout and even blank cells.
+    // Only the text of an ordinary formula or a cell value may change.
+    // Compare the rest verbatim, including cell coordinates, types, styles,
+    // unpopulated cells and the worksheet structure.
     let mut a = 0;
     let mut b = 0;
     let mut prev = (0, 0);
     // An uncached Typst formula has an empty <v></v>. Leave such elements
     // in the verbatim comparison rather than expecting a child text node.
-    let has_value = |n: &Node| n.has_tag_name("v") && n.has_children();
+    let has_value =
+        |n: &Node| n.has_tag_name("f") || (n.has_tag_name("v") && n.has_children());
     let mut values = right.descendants().filter(has_value);
     for v in left.descendants().filter(has_value) {
         let w = values.next()?;
         let cell = v.parent_element()?;
         let x = v.first_child()?.range();
         let y = w.first_child()?.range();
-        if !cell.has_tag_name("c")
+        if v.tag_name() != w.tag_name()
+            || !cell.has_tag_name("c")
             || !v.first_child()?.is_text()
             || !w.first_child()?.is_text()
             || v.children().count() != 1
@@ -233,18 +218,43 @@ fn diff_sheet(
         let parent = cell.parent_element()?;
         if !parent.has_tag_name("row")
             || parent.attribute("r")?.parse::<usize>().ok()? != row
-            || (row, col) <= prev
         {
             return None;
         }
-        prev = (row, col);
-
         let first = v.text()?;
         let second = w.text()?;
-        if cell.first_element_child()?.has_tag_name("f") {
+        if v.has_tag_name("v") && cell.first_element_child()?.has_tag_name("f") {
             // A formula cache is a result, never an edit. Assigning it would
             // silently replace the expression with a constant.
+            if (row, col) != prev
+                || v.prev_sibling_element()? != cell.first_element_child()?
+            {
+                return None;
+            }
             patch.cache_changed |= first != second;
+            continue;
+        }
+        if (row, col) <= prev || cell.first_element_child()? != v {
+            return None;
+        }
+        prev = (row, col);
+        if v.has_tag_name("f") {
+            if v.attributes().next().is_some()
+                || !matches!(cell.attribute("t").unwrap_or("n"), "n" | "str" | "b")
+                || !valid_expression(first, sheets)
+                || !valid_expression(second, sheets)
+            {
+                return None;
+            }
+            if first != second {
+                if patch.inputs.len() >= MAX_CHANGES {
+                    return None;
+                }
+                patch.inputs.push(json!({
+                    "sheet":sheet, "row":row, "col":col,
+                    "previousFormula":first, "formula":second,
+                }));
+            }
             continue;
         }
         let value = match cell.attribute("t").unwrap_or("n") {
@@ -279,7 +289,14 @@ fn diff_sheet(
     (values.next().is_none() && old.get(a..)? == new.get(b..)?).then_some(())
 }
 
-fn coordinate(address: &str) -> Option<(usize, usize)> {
+fn valid_expression(expr: &str, sheets: &HashSet<String>) -> bool {
+    let upper = expr.to_ascii_uppercase();
+    !upper.contains("NOW(")
+        && !upper.contains("TODAY(")
+        && formula::validate(expr, sheets).is_ok_and(|canonical| canonical == expr)
+}
+
+pub(crate) fn coordinate(address: &str) -> Option<(usize, usize)> {
     let split = address.find(|c: char| c.is_ascii_digit())?;
     let (letters, digits) = address.split_at(split);
     if letters.len() > 3 || !letters.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -386,11 +403,44 @@ mod tests {
             Some(vec![json!({"sheet":1,"row":2,"col":1,"value":4.0})])
         );
         for unsafe_edit in [
-            cells.replace("A2*2", "A2+2"),
+            cells.replace("A2*2", "NOW()"),
+            cells.replace("A2*2", "INDIRECT(A2)"),
+            cells.replace("A2*2", "=A2"),
+            cells.replace("A2*2", "Other!A2"),
+            cells.replace("A2*2", "A2*2<!--hidden-->"),
             cells.replace(">6<", ">8<"),
             cells.replace("<f>", "<f t='shared'>"),
         ] {
             assert!(delta(&old, &workbook(&unsafe_edit, "", None)).is_none());
+        }
+    }
+
+    #[test]
+    fn patch_cached_and_uncached_formulas_in_order() {
+        let cells = "<c r='A2'><v>3</v></c><c r='B2'><f>A2*2</f><v>6</v></c>\
+            <c r='C2' t='str'><f>SUM(A!A2:B2)</f><v></v></c>";
+        let next = cells
+            .replace("A2*2", "A!A2+4")
+            .replace(">6<", ">7<")
+            .replace("SUM(A!A2:B2)", "IF(B2&gt;1,B2,0)");
+        assert_eq!(
+            delta(&workbook(cells, "", None), &workbook(&next, "", None)),
+            Some(vec![
+                json!({"sheet":1,"row":2,"col":2,"previousFormula":"A2*2","formula":"A!A2+4"}),
+                json!({"sheet":1,"row":2,"col":3,"previousFormula":"SUM(A!A2:B2)","formula":"IF(B2>1,B2,0)"}),
+            ])
+        );
+        for unsupported in [
+            next.replace("r='B2'", "r='D2'"),
+            next.replace("A!A2+4", "TODAY()"),
+            next.replace("<f>", "<f t='array'>"),
+            next.replace("A!A2+4", "1+"),
+            next.replace("<f>A!A2+4</f>", ""),
+        ] {
+            assert!(
+                delta(&workbook(cells, "", None), &workbook(&unsupported, "", None))
+                    .is_none()
+            );
         }
     }
 

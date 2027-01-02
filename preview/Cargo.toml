@@ -2,17 +2,28 @@
 
 [package]
 name = "typst-office-preview"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
 
 [dependencies]
-axum = "0.8"
+axum = {version="0.8",features=["ws"]}
 clap = { version = "4", features = ["derive","env"] }
 roxmltree = "0.21"
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["macros","rt-multi-thread","net","signal","process"] }
+tokio = { version = "1", features = ["macros","rt-multi-thread","net","signal","process","time","sync"] }
 tower-http = { version = "0.6", features = ["fs"] }
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
+typst = { path = "../crates/typst" }
+typst-docx = { path = "../crates/typst-docx" }
+typst-xlsx = { path = "../crates/typst-xlsx" }
+typst-layout = { path = "../crates/typst-layout" }
+typst-pdf = { path = "../crates/typst-pdf" }
+typst-render = { path = "../crates/typst-render" }
+typst-svg = { path = "../crates/typst-svg" }
+typst-html = { path = "../crates/typst-html" }
+typst-utils = { path = "../crates/typst-utils" }
+typst-kit = { path = "../crates/typst-kit", features = ["embedded-fonts", "scan-fonts", "datetime", "system-packages","system-files"] }
+comemo = "0.5.1"

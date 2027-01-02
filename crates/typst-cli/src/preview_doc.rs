@@ -23,16 +23,36 @@ pub(crate) fn locations(world: &dyn World, document: &DocxDocument) -> Value {
             continue;
         };
         let Some(range) = world.range(span) else { continue };
-        let Some((line, column)) = source.lines().byte_to_line_column(range.start) else {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        // Preserve the span fallback for generated output. Only refine a
+        // fragment when its source has exactly one matching literal.
+        let literal = source.text().get(range.clone()).and_then(|s| {
+            let mut matches = s.match_indices(text);
+            let (start, _) = matches.next()?;
+            matches.next().is_none().then_some(range.start + start)
+        });
+        let Some((line, column)) =
+            source.lines().byte_to_line_column(literal.unwrap_or(range.start))
+        else {
             continue;
         };
-        let text = text.trim();
-        entries.push(json!({
+        let mut entry = json!({
             "file": file,
             "line": line + 1,
             "column": column + 1,
             "text": &text[..text.floor_char_boundary(256)],
-        }));
+        });
+        if let Some(start) = literal
+            && let Some((line, column)) =
+                source.lines().byte_to_line_column(start + text.len())
+        {
+            entry["endLine"] = json!(line + 1);
+            entry["endColumn"] = json!(column + 1);
+        }
+        entries.push(entry);
     }
     Value::Array(entries)
 }

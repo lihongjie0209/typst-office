@@ -78,10 +78,20 @@ fn map(source: &Source, workbook: Expr<'_>, sheets: &[Value]) -> Vec<Json> {
                 && let Some((line, column)) =
                     source.lines().byte_to_line_column(node.offset())
             {
-                points.push(json!({
+                let mut point = json!({
                     "file": file, "line": line + 1, "column": column + 1,
                     "sheet": index + 1, "row": row, "col": col,
-                }));
+                });
+                // Match the full argument, even when a formula is wrapped
+                // across lines. A single scalar already has exact coverage.
+                if let Some((end_line, end_column)) =
+                    source.lines().byte_to_line_column(node.range().end)
+                    && (end_line != line || end_column > column + 1)
+                {
+                    point["endLine"] = json!(end_line + 1);
+                    point["endColumn"] = json!(end_column + 1);
+                }
+                points.push(point);
             }
             points.len() < LIMIT
         };
@@ -172,6 +182,26 @@ mod tests {
     use typst::syntax::{FileId, RootedPath, VirtualPath};
 
     use super::*;
+
+    #[test]
+    fn multiline_formula_covers_the_whole_argument() {
+        let source = Source::new(
+            RootedPath::new(VirtualRoot::Project, VirtualPath::new("book.typ").unwrap())
+                .intern(),
+            r#"#excel.workbook(excel.sheet("Orders",excel.row(excel.formula(
+  "SUM(A1:A4)"
+))))"#,
+        );
+        let book = source.root().children().find_map(|node| node.cast::<Expr>()).unwrap();
+        let sheets = array![dict! {
+            "name" => "Orders",
+            "rows" => array![array![dict! {"value" => 1}]],
+        }];
+        let points = map(&source, book, sheets.as_slice());
+        assert_eq!(points[0]["line"], 1);
+        assert_eq!(points[0]["endLine"], 3);
+        assert_eq!(points[0]["endColumn"], 2);
+    }
 
     #[test]
     fn merged_and_fixed_cells() {

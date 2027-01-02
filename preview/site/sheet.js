@@ -1,5 +1,6 @@
 // OpenCalc has one engine per document. Each workbook lives in its own frame.
 import './assets/calc/embed.js'
+import {patchLayout} from './styles.js'
 
 const grid = document.querySelector('opencalc-sheet')
 grid.chrome({ header: false, menubar: false, toolbar: false, formulabar: false, localePicker: false })
@@ -65,17 +66,36 @@ async function jump(sheet, row, col) {
   }
 }
 
+// A literal text value can begin with "=". Check the cell's stored kind as
+// well as its edit text so a rejected formula cannot become a text input.
+function matchesFormula([sheet, row, col], expression) {
+  return wasm.session_cell_input(sheet, row, col) === '=' + expression
+    && JSON.parse(wasm.session_column_stats(sheet, row, col, row, col))?.types.formula === 1
+}
+
 async function patch(changes) {
   if (!sheetCount || !Array.isArray(changes) || changes.length > 256) return false
   if (wasm.session_calculation_mode() !== 'auto' || wasm.session_needs_recalculation()) return false
   if (!changes.length) return true
+  if (changes[0]?.layout) return patchLayout(changes,editor,wasm,sheetCount)
   try {
     const edits = []
-    for (const { sheet, row, col, value } of changes) {
+    for (const { sheet, row, col, value, formula, previousFormula } of changes) {
       if (!validCell(sheet, row, col)) return false
+      const at = [sheet - 1, row - 1, col - 1]
+      if (formula !== undefined || previousFormula !== undefined) {
+        // Only the Rust service validates the complete local formula grammar.
+        // Reject stale edits and noncanonical or ambiguous payloads early.
+        if (value !== undefined || typeof previousFormula !== 'string'
+            || typeof formula !== 'string' || !formula || formula.length > 8192
+            || formula !== formula.trim() || formula.startsWith('=')
+            || /[\[\]|\\{}\x00-\x1f]|\b(?:NOW|TODAY)\(/i.test(formula)
+            || !matchesFormula(at, previousFormula)) return false
+        edits.push({ at, kind: 'formula', value: formula, input: '=' + formula })
+        continue
+      }
       const text = typeof value === 'string'
       if (!text && !Number.isFinite(value)) return false
-      const at = [sheet - 1, row - 1, col - 1]
       const kind = text ? 'text' : 'number'
       if (wasm.session_cell_value_kind(...at) !== kind
           || wasm.session_cell_input(...at).startsWith('=')) return false
@@ -89,9 +109,15 @@ async function patch(changes) {
     wasm.session_set_read_only(false)
     try {
       for (const { at, kind, value, input } of edits) {
-        // WorkbookSession::edit walks the cached graph's transitive dirty
-        // set, including cross-sheet and range references, synchronously.
+        // WorkbookSession::edit updates the dependency graph, then visits
+        // dirty dependents (including ranges and cross-sheet references).
         wasm.session_set_cell(...at, input)
+        if (kind === 'formula') {
+          if (!matchesFormula(at, value) || wasm.session_cell_value_kind(...at) === 'error') {
+            throw new Error('Formula did not round-trip')
+          }
+          continue
+        }
         const actual = wasm.session_cell_input(...at)
         if (wasm.session_cell_value_kind(...at) !== kind
             || (kind === 'text' ? actual !== input : Number(actual) !== value)) {

@@ -14,7 +14,7 @@ fetch() {
   git -C "$1" diff --quiet HEAD --
 }
 fetch opencalc 0efa6f6198f279a48f9e09a43c6b645d6576c5b5
-fetch opendoc 1028012b2bad77cd3fb5511ad3a81d02d909dbce
+fetch opendoc 60849afc874448ee7fea8fedfd4e5e714e9ef5c9
 download() {
   curl -fLsS --retry 3 "$1" -o "$2"
   echo "$3  $2" | sha256sum -c -

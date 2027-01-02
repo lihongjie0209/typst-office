@@ -74,7 +74,24 @@ for (const [name, expected] of Object.entries(pages)) {
           break;
         case "table-header":
           if (process.env.PREVIEW_STRICT) {
-            for (let i = 0; i < doc.pageCount; i++) assert.match(doc.pageText(i), /^Name\s+Cost/);
+            const rendered = [];
+            result.rowCounts = [];
+            for (let i = 0; i < doc.pageCount; i++) {
+              const page = doc.pageText(i);
+              const rows = page.match(/Item \d+/g) || [];
+              if (rows.length) assert.match(page, /^Name\s+Cost/);
+              else {
+                // The trailing paragraph belongs outside the table.
+                assert.equal(i, doc.pageCount - 1);
+                assert.equal(page.trim(), "Tail");
+              }
+              result.rowCounts.push(rows.length);
+              rendered.push(...rows);
+            }
+            if (result.rowCounts.join() !== "7,7,7,7,7,5") {
+              result.differences.push(`Rows per page: Word 7,7,7,7,7,5, viewer ${result.rowCounts.join()}`);
+            }
+            assert.deepEqual(rendered, Array.from({ length: 40 }, (_, i) => "Item " + i));
           }
           assert.deepEqual(text.match(/Item \d+/g), Array.from({ length: 40 }, (_, i) => "Item " + i));
           assert.match(text, /Tail/);

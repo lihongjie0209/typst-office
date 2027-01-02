@@ -42,6 +42,59 @@ async function checkWorkbook(page, edit) {
   console.log('XLSX updated one input in place and matched fresh formula results')
 }
 
+// Replace an expression, move its dependency, then resize and recolor cells.
+// Compare each in-place result with a fresh load of the same package.
+async function checkEdits(page,edit) {
+  const grid=page.frameLocator('main iframe:visible').locator('opencalc-sheet')
+  const read=()=>grid.evaluate(async el=>{
+    const editor=await el.ready
+    const api=editor.wasmApi()
+    return [api.session_read_only(),api.session_can_undo(),editor.isDirty(),
+      api.session_cell_input(0,0,1),JSON.parse(api.session_cells(0,0,0,0,3)).map(c=>c.gv),
+      JSON.parse(api.session_cells(1,0,0,0,0))[0].gv]
+  })
+  const formula=(a,c,expr,cache)=>`#excel.workbook(
+    excel.sheet("Data",excel.row(${a},excel.formula("${expr}",result:${cache}),${c},excel.formula("B1+10"))),
+    excel.sheet("Totals",excel.row(excel.formula("Data!D1+100"))))`
+  const layout=(w,h,color)=>`#excel.workbook(excel.sheet("Data",widths:(${w},18,18),heights:(${h},24),
+    excel.row(excel.cell("Alpha",bold:true,fill-color:"#${color}"),"123",45),
+    excel.row(excel.cell(1,fill-color:"#${color}"),"123",45)))`
+  async function apply(source) {
+    edit(source)
+    await page.waitForFunction(text=>document.querySelector('.source-lines').textContent===text,
+      source.replaceAll('\n',''))
+  }
+  const remember=()=>grid.evaluate(el=>{window.original=el})
+  const retained=()=>grid.evaluate(el=>el===window.original)
+  await apply(formula(3,4,'A1*2',6))
+  await remember()
+  await apply(formula(3,4,'C1*3',12))
+  assert.ok(await retained())
+  await apply(formula(10,4,'C1*3',12))
+  assert.deepEqual(await read(),[true,false,false,'=C1*3',[10,12,4,22],122])
+  await apply(formula(10,6,'C1*3',18))
+  assert.ok(await retained())
+  assert.deepEqual(await read(),[true,false,false,'=C1*3',[10,18,6,28],128])
+  await apply(layout(16,20,'ABCDEF'))
+  assert.ok(!await retained())
+  await remember()
+  await apply(layout(21,28,'FFAABB'))
+  assert.ok(await retained())
+  assert.equal(await page.evaluate(()=>window.latest.layoutChanges),4)
+  const style=()=>grid.evaluate(async el=>{
+    const editor=await el.ready
+    const api=editor.wasmApi()
+    return [api.session_col_width(0,0),api.session_row_height_points(0,0),
+      JSON.parse(api.session_cell_format(0,0,0)).bg,api.session_read_only(),
+      api.session_can_undo(),editor.isDirty()]
+  })
+  const patched=await style()
+  await page.reload()
+  await page.waitForFunction(()=>window.latest?.format==='xlsx')
+  assert.deepEqual(await style(),patched)
+  console.log('XLSX formula replacement and layout changes passed',patched)
+}
+
 async function checkPages(page, format, edit) {
   const at = n => page.waitForFunction(({n,count})=>
     document.querySelector('#pages').textContent===n+' / '+count,{n,count})
@@ -108,7 +161,10 @@ async function exercise(browser,format) {
       if (detail.reusedPages>0) window.lastReuse=detail.reusedPages
     },true))
     await page.goto(url)
-    if (format==='xlsx') await checkWorkbook(page,edit)
+    if (format==='xlsx') {
+      await checkWorkbook(page,edit)
+      await checkEdits(page,edit)
+    }
     else await checkPages(page,format,edit)
     assert.deepEqual(errors,[])
   } catch (err) {

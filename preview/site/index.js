@@ -1,4 +1,6 @@
 import {virtualize} from './virtual.js'
+import {openNative,renderNative} from './native.js'
+import {findAnchor,hitAnchor} from './anchors.js'
 import {paint} from './tiles.js'
 
 function wordEngine() {
@@ -90,7 +92,7 @@ export function createPreview(stage) {
     const r=event.currentTarget.getBoundingClientRect()
     const page=Number(event.currentTarget.dataset.page)
     const x=(event.clientX-r.left)/r.width, y=(event.clientY-r.top)/r.height
-    reveal(anchors.find(p=>p.page===page && p.x<=x && x<=p.x+p.w && p.y<=y && y<=p.y+p.h))
+    reveal(hitAnchor(anchors,page,x,y))
   }
   function highlight(p,target) {
     mark?.remove()
@@ -136,13 +138,15 @@ export function createPreview(stage) {
         const size=sizes?.[page-1]
         if (!size) return estimate
         const {widthPt:w,heightPt:h}=size
-        const scale=zoom || Math.min(2,(width-44)*72/(96*w))
+        const scale=zoom || (format==='pdf' ? (width-44)*72/(96*w) : Math.min(2,(width-44)*72/(96*w)))
         const factor=Math.min(96*Math.max(0.1,scale)*ratio/72,Math.sqrt(14000000/(w*h)))
         return {width:Math.ceil(w*factor)/ratio,height:Math.ceil(h*factor)/ratio}
       },
       async render(page,signal) {
         const frame=format==='pdf'
-          ? await (await import('./pdf.js')).renderPdf(task,page-1,width,zoom,ratio,()=>!signal.aborted)
+          ? task.native
+            ? await renderNative(task,page-1,width,zoom,ratio,()=>!signal.aborted,signal)
+            : await (await import('./pdf.js')).renderPdf(task,page-1,width,zoom,ratio,()=>!signal.aborted)
           : await task.render({page:page-1,width,scale:zoom,ratio})
         if (!frame || signal.aborted) return null
         const target=document.createElement('canvas')
@@ -177,15 +181,17 @@ export function createPreview(stage) {
         next=sheetEngine(stage)
         await next.open(bytes,name)
       } else if (format==='pdf') {
-        const pdf=await import('./pdf.js')
+        const native=!!newMap?.native
+        const pdf=native ? null : await import('./pdf.js')
         if (!current()) return null
-        if (bytes) next=pdf.openPdf(bytes)
+        if (bytes) next=native ? openNative(newMap) : pdf.openPdf(bytes)
         const task=next||engine
         const count=(await task.promise).numPages
         if (!current()) return null
         const reuse=refresh && page<=count && ratio===previous?.ratio && map?.pages?.[page-1] &&
           map.pages[page-1]===newMap?.pages?.[page-1] && zoom===state.zoom && page===state.page
-        result=reuse ? {page:page-1,count,skipped:true} : await pdf.renderPdf(task,page-1,width,zoom,ratio,current)
+        result=reuse ? {page:page-1,count,skipped:true,sizes:task.sizes}
+          : await (native ? renderNative : pdf.renderPdf)(task,page-1,width,zoom,ratio,current)
       } else {
         if (bytes && !refresh) next=wordEngine()
         const task=next||engine
@@ -232,7 +238,7 @@ export function createPreview(stage) {
       }
       accepted=true
       return commit({name,format,zoom,page:result?result.page+1:0,pageCount:result?.count||0,
-        ...diff,continuous,skipped:!!result?.skipped,updatedCells:null,missing:result?.missing||0,
+        ...diff,continuous,native:!!engine.native,skipped:!!result?.skipped,updatedCells:null,layoutChanges:0,missing:result?.missing||0,
         reusedPages:result?.stats?.reusedPages||0})
     } catch (err) {
       if (current()) throw err
@@ -255,7 +261,7 @@ export function createPreview(stage) {
       if (!await engine.frame.contentWindow.viewer.patch(changes) || id!==generation) return false
       map=newMap
       anchors=map?.locations||[]
-      commit({...state,updatedCells:changes.length})
+      commit({...state,updatedCells:changes[0]?.layout ? null : changes.length,layoutChanges:changes[0]?.layout ? changes.length : 0})
       return true
     },
     async goToPage(page) {
@@ -272,14 +278,14 @@ export function createPreview(stage) {
       if (!!enabled===state.continuous) return state
       return display(state.name,null,map,false,state.page,state.zoom,!!enabled)
     },
-    async jumpToSource({file,line,column=1}) {
-      const point=anchors.filter(p=>p.file===file && p.line===line)
-        .sort((a,b)=>Math.abs(a.column-column)-Math.abs(b.column-column))[0]
+    async jumpToSource(source) {
+      const before=anchors
+      const point=findAnchor(anchors,source,state?.page)
       if (!point) return false
       if (point.sheet) return engine.frame.contentWindow.viewer.jump(point.sheet,point.row,point.col)
       if (point.page!==state.page && !await view.goToPage(point.page)) return false
       const target=scroll ? scroll.canvas(point.page)||await scroll.jump(point.page) : canvas
-      if (!target || !anchors.includes(point)) return false
+      if (!target || before!==anchors) return false
       highlight(point,target)
       return true
     },
