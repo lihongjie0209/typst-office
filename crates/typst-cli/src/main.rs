@@ -9,6 +9,9 @@ mod greet;
 mod info;
 mod init;
 mod packages;
+mod preview_doc;
+mod preview_pdf;
+mod preview_sheet;
 mod query;
 mod terminal;
 #[cfg(feature = "self-update")]

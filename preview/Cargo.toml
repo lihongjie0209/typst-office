@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "typst-office-preview"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive","env"] }
+roxmltree = "0.21"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros","rt-multi-thread","net","signal","process"] }
+tower-http = { version = "0.6", features = ["fs"] }
+zip = { version = "8.6", default-features = false, features = ["deflate"] }

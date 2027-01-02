@@ -22,7 +22,7 @@ pub(crate) struct Textbox {
     anchor: Anchor,
     width: u32,
     height: u32,
-    runs: Vec<(String, RunStyle)>,
+    pub(crate) runs: Vec<(String, RunStyle, crate::model::TextSpans)>,
 }
 
 /// Called after Typst has applied inline show rules, including strong and emph.
@@ -67,8 +67,8 @@ impl Textbox {
         let mut runs = vec![];
         for node in body {
             match node {
-                Node::Text(text, style) => runs.push((text, style)),
-                Node::Linebreak => runs.push(("\n".into(), RunStyle::default())),
+                Node::Text(text, style, spans) => runs.push((text, style, spans)),
+                Node::Linebreak => runs.push(("\n".into(), RunStyle::default(), vec![])),
                 Node::Tag(_) => {}
                 _ => bail!(
                     elem.span(),
@@ -139,7 +139,7 @@ impl Textbox {
         w.start_element("wps:txbx");
         w.start_element("w:txbxContent");
         w.start_element("w:p");
-        for (text, style) in &self.runs {
+        for (text, style, _) in &self.runs {
             run(w, text, style, false);
         }
         w.end_element();

@@ -1,155 +1,76 @@
-const el = q => document.querySelector(q)
-const sample = el('#sample'), file = el('#file'), status = el('#status')
-const scale = el('#scale'), stage = el('main'), sheet = el('section'), doc = el('article')
-const canvas = el('canvas')
-let revision = 0, page = 0, current = '', worker, grid, tag, live
-const fail = error => status.textContent = '预览失败 · ' + String(error).slice(0,180)
-let pdf, pendingPdf
-function releasePdf() {
-  pdf?.destroy()
-  pdf = undefined
-}
-function show(name, isDoc) {
-  if (!isPdf(name)) releasePdf()
-  doc.hidden = el('#tools').hidden = !isDoc
-  sheet.hidden = isDoc
-  if (current !== name) stage.scrollTop = stage.scrollLeft = 0
-  el('#name').textContent = current = name
-}
-const isPdf = name => /\.pdf$/i.test(name)
-function pager(name, next, count) {
-  show(name,true)
-  if (page !== next) stage.scrollTop = 0
-  page = next
-  el('#pages').textContent = (page+1) + ' / ' + count
-  el('#prev').disabled = page === 0
-  el('#next').disabled = page === count - 1
-}
-async function drawPdf(id, name, bytes, target) {
-  const valid = () => id === revision
-  let task
-  try {
-    const {openPdf,renderPdf} = await import('./pdf.js')
-    if (!valid()) return
-    task = bytes ? openPdf(bytes) : pdf
-    if (bytes) pendingPdf = task
-    const ratio = Math.min(devicePixelRatio,2)
-    const frame = await renderPdf(task,target,stage.clientWidth,parseInt(scale.value)/100,ratio,valid)
-    if (!valid()) return
-    if (bytes) {
-      releasePdf()
-      pdf = task
-    }
-    pager(name,frame.page,frame.count)
-    canvas.width = frame.canvas.width
-    canvas.height = frame.canvas.height
-    canvas.style.width = canvas.width / ratio + 'px'
-    canvas.getContext('2d').drawImage(frame.canvas,0,0)
-    status.textContent = 'PDF.js · 已渲染'
-  } catch (error) {
-    if (valid()) fail(error)
-  } finally {
-    if (task && task === pendingPdf) {
-      pendingPdf = undefined
-      if (task !== pdf) await task.destroy()
-    }
-  }
-}
-function draw(id, name, bytes, target) {
-  if (isPdf(name)) return drawPdf(id,name,bytes,target)
-  if (!worker) {
-    worker = new Worker('./doc.js', {type:'module'})
-    worker.onerror = e => { fail(e.message); worker.terminate(); worker = undefined }
-  }
-  worker.onmessage = ({data}) => {
-    if (data.id !== revision || data.id !== id) return
-    if (data.error) return fail(data.error)
-    pager(name,data.page,data.count)
-    canvas.width = data.w
-    canvas.height = data.h
-    canvas.style.width = data.w / pixelRatio + 'px'
-    canvas.getContext('2d').putImageData(new ImageData(data.rgba,data.w,data.h),0,0)
-    status.textContent = data.missing ? '有 ' + data.missing + ' 个字符缺少字形' : 'OpenDoc · 已渲染'
-  }
-  const pixelRatio = Math.min(devicePixelRatio,2)
-  worker.postMessage({id,bytes,page:target,scale:parseInt(scale.value)/100,
-    ratio:pixelRatio,width:stage.clientWidth},bytes?[bytes]:[])
-}
-function redraw(target) {
-  if (!doc.hidden && (worker || pdf)) draw(++revision,current,null,target)
-}
-el('#prev').onclick = () => redraw(page-1)
-el('#next').onclick = () => redraw(page+1)
-scale.onchange = () => redraw(page)
-let timer
-onresize = () => { clearTimeout(timer); if (scale.value === '0') timer = setTimeout(()=>redraw(page),200) }
+import {createPreview} from './index.js'
+import {attachSource} from './source.js'
 
-let opening = Promise.resolve()
-async function load(name, getBytes) {
-  const id = ++revision
-  pendingPdf?.destroy()
-  pendingPdf = undefined
-  status.textContent = '加载中…'
+const $=id=>document.getElementById(id)
+const stage=document.querySelector('main')
+const view=createPreview(stage)
+const source=attachSource(view,stage)
+let live=true, version='', busy=false
+
+stage.addEventListener('typst-render',({detail:s})=>{
+  $('name').textContent=s.name
+  $('tools').hidden=!s.pageCount
+  $('prev').disabled=s.page<=1
+  $('next').disabled=s.page>=s.pageCount
+  $('pages').textContent=s.page+' / '+s.pageCount
+  $('scale').value=s.zoom ? Math.round(s.zoom*100)+'%' : '0'
+  const label={pdf:'PDF.js',docx:'OpenDoc',xlsx:'OpenCalc'}[s.format]
+  const info=s.updatedCells!=null ? '更新 '+s.updatedCells+' 格' : s.skipped ? '复用当前页' :
+    s.pageCount ? '更新 '+s.updatedTiles+' / '+s.totalTiles+' 图块' : '工作簿'
+  $('status').textContent=label+' · 已渲染 · '+info+(s.missing ? ' · 缺少 '+s.missing+' 个字形' : '')
+})
+function failed(err){$('status').textContent='预览失败 · '+err.message}
+$('prev').onclick=()=>view.goToPage(view.state.page-1).catch(failed)
+$('next').onclick=()=>view.goToPage(view.state.page+1).catch(failed)
+$('scale').onchange=()=>view.setZoom(parseFloat($('scale').value)/100).catch(failed)
+new ResizeObserver(()=>{
+  if (view.state?.zoom===0 && view.state.pageCount) view.setZoom(0).catch(failed)
+}).observe(stage)
+
+let selection=0
+async function choose(name,file) {
+  const id=++selection
+  live=false
+  $('status').textContent='正在预览…'
   try {
-    const bytes = await getBytes()
-    if (revision !== id) return
-    if (isPdf(name) || /\.docx$/i.test(name)) return draw(id,name,bytes,name === current ? page : 0)
-    if (!/\.xlsx$/i.test(name)) throw Error('请选择 PDF、DOCX 或 XLSX')
-    // Serialize workbook replacement. Never let a slower open finish after a newer one.
-    opening = opening.catch(()=>{}).then(async () => {
-      await import('./assets/calc/embed.js')
-      if (revision !== id) return
-      if (!grid) {
-        grid = document.createElement('opencalc-sheet')
-        sheet.append(grid)
-        await grid.ready
-        grid.chrome({menubar:false,toolbar:false,formulabar:false})
-      }
-      await grid.configure({access:'view'})
-      if (revision !== id) return
-      if (!await grid.open(bytes,name)) throw Error("无法读取工作簿")
-      await grid.configure({access:'view'})
-      if (revision !== id) return
-      show(name,false)
-      window.dispatchEvent(new Event('resize'))
-      status.textContent = 'OpenCalc · 只读工作表'
-    })
-    await opening
-  } catch (error) { if (id === revision) fail(error) }
+    const bytes=file || await (await fetch('./samples/'+name)).arrayBuffer()
+    if (id===selection && await view.open(name,bytes)) source.update([])
+  } catch(err){if (id===selection) failed(err)}
 }
-async function fetchBytes(path) {
-  const res = await fetch(path)
-  if (!res.ok) throw Error('文件不可用')
-  return res.arrayBuffer()
+$('sample').onchange=()=>choose($('sample').value)
+$('choose').onclick=()=>$('file').click()
+$('file').onchange=()=>{
+  const file=$('file').files[0]
+  if (file){$('sample').value=''; choose(file.name,file)}
+  $('file').value=''
 }
-async function poll() {
-  if (sample.value !== 'live') return
+
+async function poll(name) {
+  if (!live || busy) return
+  busy=true
   try {
-    const res = await fetch('/output',{method:'HEAD',cache:'no-store'})
-    if (sample.value !== 'live') return
-    if (!res.ok) { status.textContent='等待编译输出…'; return }
-    const next = res.headers.get('etag')
-    if (next !== tag) { tag = next; await load(live,()=>fetchBytes('/output')) }
-  } catch { status.textContent='等待本地服务…' }
+    const response=await fetch('/revision?from='+encodeURIComponent(version))
+    if (!live || response.status===204) return
+    if (!response.ok) throw Error('读取版本失败')
+    const revision=await response.json()
+    if (!live) return
+    const {changes,map}=revision
+    if (!changes || !await view.patch(changes,map)) {
+      const output=await fetch('/output')
+      if (output.headers.get('etag')!=='"'+revision.version+'"') return
+      const bytes=await output.arrayBuffer()
+      if (!live) return
+      const result=version ? await view.refresh(bytes,map) : await view.open(name,bytes,map)
+      if (!result || !live) return
+    }
+    source.update(map?.files||[])
+    version=revision.version
+  } catch(err){if (live) failed(err)}
+  finally {busy=false; if (live) setTimeout(()=>poll(name),250)}
 }
-sample.onchange = () => {
-  tag = undefined
-  const name = sample.value
-  if (name === 'live') return poll()
-  load(name,()=>fetchBytes('./samples/'+name))
-}
-el('#choose').onclick = () => file.click()
-file.onchange = () => {
-  const input = file.files[0]
-  if (!input) return
-  sample.value = ''
-  load(input.name,()=>input.arrayBuffer())
-  file.value = ''
-}
-live = await fetch('/config').then(r=>r.json()).then(c=>c.name).catch(()=>null)
-if (live) {
-  sample.add(new Option('跟随编译输出','live'),0)
-  sample.value = 'live'
-  setInterval(poll,isPdf(live) ? 250 : 600)
-}
-sample.onchange()
+const {name}=await (await fetch('/config')).json()
+if (name) {
+  $('sample').value=''
+  $('status').textContent='正在等待编译…'
+  poll(name)
+} else if (live) choose($('sample').value)

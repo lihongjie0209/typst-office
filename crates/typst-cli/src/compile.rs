@@ -400,10 +400,25 @@ fn compile_and_export(
     config: &mut CompileConfig,
 ) -> Warned<SourceResult<Vec<Output>>> {
     match config.output_format {
-        OutputFormat::Pdf | OutputFormat::Png | OutputFormat::Svg => {
-            typst::compile::<PagedDocument>(world)
-                .and_then(|document| export_paged(&document, config))
-        }
+        OutputFormat::Pdf | OutputFormat::Png | OutputFormat::Svg => typst::compile::<
+            PagedDocument,
+        >(world)
+        .and_then(|document| {
+            export_paged(&document, config).and_then(|outputs| {
+                if matches!(config.output_format, OutputFormat::Pdf) {
+                    publish_map(world, config, || {
+                        let pages = document
+                            .pages()
+                            .iter()
+                            .map(|page| format!("{:032x}", typst_utils::hash128(page)))
+                            .collect();
+                        (crate::preview_pdf::locations(world, &document), pages)
+                    })
+                    .at(Span::detached())?;
+                }
+                Ok(outputs)
+            })
+        }),
         OutputFormat::Html => {
             let Warned { output, warnings } = typst::compile::<HtmlDocument>(world);
             let result = output.and_then(|document| export_html(&document, config));
@@ -412,8 +427,11 @@ fn compile_and_export(
                 warnings,
             }
         }
-        OutputFormat::Docx => {
-            export_office(config, "DOCX", typst::compile(world), |doc| {
+        OutputFormat::Docx => export_office(
+            config,
+            "DOCX",
+            typst::compile(world),
+            |world, doc| {
                 if overwrites_dependency(world, &config.output) {
                     bail!(
                         Span::detached(),
@@ -432,11 +450,18 @@ fn compile_and_export(
                     })
                     .at(Span::detached())?;
                 typst_docx::docx_with_template(doc, &bytes)
-            })
-        }
-        OutputFormat::Xlsx => {
-            export_office(config, "XLSX", typst::compile(world), typst_xlsx::xlsx)
-        }
+            },
+            crate::preview_doc::locations,
+            world,
+        ),
+        OutputFormat::Xlsx => export_office(
+            config,
+            "XLSX",
+            typst::compile(world),
+            |_, doc| typst_xlsx::xlsx(doc),
+            crate::preview_sheet::locations,
+            world,
+        ),
         OutputFormat::Bundle => typst::compile::<Bundle>(world)
             .and_then(|bundle| export_bundle(bundle, config)),
     }
@@ -447,7 +472,9 @@ fn export_office<T>(
     config: &CompileConfig,
     format: &str,
     mut result: Warned<SourceResult<T>>,
-    encode: impl FnOnce(&T) -> SourceResult<Vec<u8>>,
+    encode: impl FnOnce(&mut SystemWorld, &T) -> SourceResult<Vec<u8>>,
+    locations: impl FnOnce(&dyn typst::World, &T) -> serde_json::Value,
+    world: &mut SystemWorld,
 ) -> Warned<SourceResult<Vec<Output>>> {
     if config.office_strict && result.output.is_ok() && !result.warnings.is_empty() {
         for warning in result.warnings.make_mut() {
@@ -456,9 +483,11 @@ fn export_office<T>(
         return Err(result.warnings).into();
     }
     result.and_then(|doc| {
-        let buffer = encode(&doc)?;
+        let buffer = encode(world, &doc)?;
         write_office(&config.output, &buffer)
             .map_err(|err| eco_format!("failed to write {format} file ({err})"))
+            .at(Span::detached())?;
+        publish_map(world, config, || (locations(world, &doc), vec![]))
             .at(Span::detached())?;
         Ok(vec![config.output.clone()])
     })
@@ -959,4 +988,52 @@ impl From<args::PdfStandard> for typst_pdf::PdfStandard {
             args::PdfStandard::UA_1 => typst_pdf::PdfStandard::UA_1,
         }
     }
+}
+
+/// The local preview watcher publishes a sidecar only after a successful export.
+fn publish_map(
+    world: &SystemWorld,
+    config: &CompileConfig,
+    build: impl FnOnce() -> (serde_json::Value, Vec<String>),
+) -> StrResult<()> {
+    use serde_json::json;
+    use typst::World;
+    use typst::syntax::{RootedPath, VirtualPath, VirtualRoot};
+    let Some(path) = std::env::var_os("TYPST_PREVIEW_MAP") else { return Ok(()) };
+    let Output::Path(output) = &config.output else { return Ok(()) };
+    let (locations, pages) = build();
+    let mut files = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut remaining = 4 * 1024 * 1024usize;
+    let id = world.main();
+    let main = id.vpath().get_without_slash();
+    let names = locations
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|loc| loc["file"].as_str());
+    for file in std::iter::once(main).chain(names) {
+        if files.len() >= 128 {
+            break;
+        }
+        if !file.ends_with(".typ") || !seen.insert(file) {
+            continue;
+        }
+        let Ok(vpath) = VirtualPath::new(file) else { continue };
+        let id = RootedPath::new(VirtualRoot::Project, vpath).intern();
+        let Ok(source) = world.source(id) else { continue };
+        let Some(left) = remaining.checked_sub(source.text().len()) else { continue };
+        remaining = left;
+        files.push(json!({"file":file,"text":source.text()}));
+    }
+    let meta = output.metadata().map_err(|err| eco_format!("{err}"))?;
+    let time = meta
+        .modified()
+        .map_err(|err| eco_format!("{err}"))?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let map = json!({"version":format!("{time}-{}",meta.len()),"locations":locations,"files":files,"pages":pages});
+    write_office(&Output::Path(path.into()), &serde_json::to_vec(&map).unwrap())
+        .map_err(|err| eco_format!("failed to write preview index ({err})"))
 }

@@ -2,7 +2,7 @@ name: Office WASM preview
 on:
   push:
     branches: [main]
-    paths: ['preview/**', 'tests/preview/**', '.github/workflows/preview.yml', 'crates/typst-docx/**', 'crates/typst-xlsx/**', 'tests/office-code/**']
+    paths: ['preview/**', 'crates/typst-cli/**', 'tests/preview/**', '.github/workflows/preview.yml', 'crates/typst-docx/**', 'crates/typst-xlsx/**', 'tests/office-code/**']
   workflow_dispatch:
 
 permissions:
@@ -37,17 +37,26 @@ jobs:
       - name: Test the read-only browser and worksheet navigation
         run: |
           npm install --prefix "$RUNNER_TEMP/pw" --ignore-scripts --no-audit --no-fund playwright-core@1.65.1
-          node preview/server.mjs &
+          cargo +1.96.0 test --locked --manifest-path preview/Cargo.toml
+          cargo +1.96.0 build --locked --manifest-path preview/Cargo.toml
+          export PREVIEW_BIN="$PWD/preview/target/debug/typst-office-preview"
+          export TYPST_BIN="$PWD/target/debug/typst"
+          "$PREVIEW_BIN" &
           trap 'kill $!' EXIT
           export NODE_PATH="$RUNNER_TEMP/pw/node_modules" CHROME="$(command -v google-chrome)"
           node tests/preview/browser.cjs
-          TYPST_BIN="$PWD/target/debug/typst" node tests/preview/watch.cjs
+          node tests/preview/watch.cjs
+          bash preview/package.sh "$PWD/preview-results"
+          npm install --prefix "$RUNNER_TEMP/consumer" --ignore-scripts --no-audit --no-fund "$PWD"/preview-results/*.tgz
+          node tests/preview/sdk.cjs "$RUNNER_TEMP/consumer/node_modules/typst-office-preview"
+          cp "$PREVIEW_BIN" "$TYPST_BIN" preview/
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: office-wasm-preview
           path: |
             preview/site
-            preview/server.mjs
+            preview/typst-office-preview
+            preview/typst
             preview/README.md
             preview/report.typ
             preview-results

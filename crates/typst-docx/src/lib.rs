@@ -98,3 +98,95 @@ pub fn register(rules: &mut NativeRuleMap) {
         Ok(body)
     });
 }
+
+impl DocxDocument {
+    /// Return up to `limit` non-blank source fragments in document order.
+    /// The viewer determines their final positions after Word pagination.
+    pub fn preview_text(&self, limit: usize) -> Vec<(&str, typst_syntax::Span)> {
+        let mut text = PreviewText { limit, fragments: vec![] };
+        text.visit(&self.nodes);
+        text.fragments
+    }
+}
+
+struct PreviewText<'a> {
+    limit: usize,
+    fragments: Vec<(&'a str, typst_syntax::Span)>,
+}
+
+impl<'a> PreviewText<'a> {
+    fn visit(&mut self, nodes: &'a [Node]) {
+        for node in nodes {
+            if self.fragments.len() >= self.limit {
+                break;
+            }
+            match node {
+                Node::Text(text, _, spans) => self.run(text, spans),
+                Node::Textbox(textbox) => {
+                    for (text, _, spans) in &textbox.runs {
+                        self.run(text, spans);
+                    }
+                }
+                Node::Paragraph { body, .. }
+                | Node::Link { body, .. }
+                | Node::InternalLink { body, .. }
+                | Node::Footnote { body, .. } => self.visit(body),
+                Node::List { items, .. } => {
+                    for item in items {
+                        self.visit(item);
+                    }
+                }
+                Node::Table { rows, .. } => {
+                    for cell in rows.iter().flatten() {
+                        self.visit(&cell.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run(&mut self, text: &'a str, spans: &model::TextSpans) {
+        for (range, span) in spans {
+            if self.fragments.len() >= self.limit {
+                break;
+            }
+            // Reference fields can consume the numeric suffix of a merged run.
+            if !span.is_detached()
+                && let Some(fragment) = text.get(range.start..range.end.min(text.len()))
+                && !fragment.trim().is_empty()
+            {
+                self.fragments.push((fragment, *span));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use typst_syntax::{FileId, Source, Span};
+
+    use super::*;
+
+    #[test]
+    fn preview_preserves_merged_fragments_and_skips_reference_suffix() {
+        let source = Source::new(FileId::new_for_test("preview.typ"), "中文 *word*");
+        let first = source.root().children().next().unwrap().span();
+        let last = source.root().children().next_back().unwrap().span();
+        let nodes = vec![Node::Paragraph {
+            heading: None,
+            layout: None,
+            style: None,
+            body: vec![Node::Text(
+                "中文 word".into(),
+                RunStyle::default(),
+                vec![(0..6, first), (6..7, Span::detached()), (7..12, last)],
+            )],
+        }];
+        let mut preview = PreviewText { limit: 2, fragments: vec![] };
+        preview.visit(&nodes);
+        assert_eq!(preview.fragments, [("中文", first), ("word", last)]);
+        preview.visit(&nodes);
+        assert_eq!(preview.fragments.len(), 2);
+    }
+}

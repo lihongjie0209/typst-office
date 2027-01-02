@@ -521,7 +521,7 @@ impl Body {
                     self.paragraph(None, depth, number);
                     self.reference(*dest, *page, text, style);
                 }
-                Node::Reference { text, style, .. } | Node::Text(text, style) => {
+                Node::Reference { text, style, .. } | Node::Text(text, style, _) => {
                     self.paragraph(None, depth, number);
                     if let Some(link) = link {
                         link.start(&mut self.doc);

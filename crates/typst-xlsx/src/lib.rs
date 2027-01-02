@@ -20,6 +20,18 @@ pub struct XlsxDocument {
     span: Span,
 }
 
+impl XlsxDocument {
+    /// The evaluated worksheets in workbook order.
+    pub fn sheets(&self) -> &Array {
+        &self.sheets
+    }
+
+    /// The source span of the workbook element.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
 impl Output for XlsxDocument {
     fn target() -> Target {
         Target::Xlsx

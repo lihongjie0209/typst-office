@@ -2,6 +2,9 @@ use typst_library::foundations::Label;
 use typst_library::introspection::{Location, Tag};
 use typst_syntax::Span;
 
+/// UTF-8 byte ranges in a merged Word run and their original source spans.
+pub(crate) type TextSpans = Vec<(std::ops::Range<usize>, Span)>;
+
 #[derive(Debug, Clone)]
 pub(crate) enum Node {
     Tag(Tag),
@@ -20,7 +23,7 @@ pub(crate) enum Node {
         style: Option<usize>,
         body: Vec<Node>,
     },
-    Text(String, RunStyle),
+    Text(String, RunStyle, TextSpans),
     CaptionNumber {
         dest: Location,
         table: bool,

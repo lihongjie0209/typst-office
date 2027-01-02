@@ -1,35 +1,47 @@
-# Typst Office 本地只读预览
+# Typst Office 只读预览
 
-解压完整包，使用 Node.js 22 或更高版本，在包含 server.mjs 的目录运行以下命令。打开终端输出的地址，默认是 http://127.0.0.1:4717 。
-
-```sh
-node server.mjs
-```
-
-可选择内置的七个示例，也可打开自己的 PDF、DOCX 或 XLSX。浏览器本地读取文件，无需上传。PDF 和 Word 支持翻页和缩放，Excel 保留工作表切换、选取和复制。演示只面向可信文档，不提供文件写回。端口可用 PORT 环境变量设置。
-
-## PDF 实时预览
-
-安装 Typst CLI 并将其加入 PATH，或用环境变量 TYPST_BIN 指定可执行文件。传入可信的 Typst 主文件即可启动监听。服务会在独立临时目录生成 PDF，不覆盖源文件旁的同名 PDF。退出服务时会清理临时目录。
+完整包包含 Rust 服务、配套 Typst CLI 和本地浏览器资源。启动后打开终端输出的地址，默认是 http://127.0.0.1:4717 。服务只监听本机，可用 `--port` 或 PORT 更换端口。浏览器运行 PDF.js、OpenDoc 和 OpenCalc，不需要 Node 服务或外部 CDN。
 
 ```sh
-node server.mjs /absolute/path/to/report.typ
+./typst-office-preview
+./typst-office-preview report.typ --format pdf
+./typst-office-preview report.typ --format docx
+./typst-office-preview orders.typ --format xlsx
+./typst-office-preview report.docx
 ```
 
-如果已有编译流程，也可以使用 `node server.mjs /absolute/path/to/report.pdf` 跟随现有文件，此模式无需安装 Typst。浏览器每 250 毫秒检查 PDF 的修改时间和大小，发生变化后重新解析并绘制当前页。若当前页不再存在会回到最后一页。编译失败时保留最后一次成功的画面，诊断信息在终端显示。打印时请使用原始 PDF。
+Windows 使用同名 .exe。无参数可打开七个示例或本地文件。输入 .typ 时默认 PDF，使用配套 CLI 的 watch 监听主文件和依赖。CLI 查找顺序为 TYPST_BIN、服务同目录、PATH。旧版 CLI 无法提供配对的定位索引，请使用同次构建的 CLI。编译结果与索引保存在临时目录，正常退出时清理。编译错误见终端，页面保留上次成功的结果。直接传入 PDF、DOCX、XLSX 可跟随已有文件，此模式没有源码栏。
 
-预览使用本地 PDF.js 解析输出文件，支持翻页和缩放。当前没有源码定位、编辑、表单填写或带密码的 PDF 解锁功能。
+仅用于可信文件。服务没有身份验证，同一台机器上的进程可以访问预览、主源码和参与定位的项目源码。不要公开转发端口。网页没有写回功能。
 
-## Word 与 Excel 实时预览
+## 定位和局部更新
 
-使用本仓库支持 Office 输出的 Typst CLI。在项目目录运行第一条命令，在预览目录运行第二条，路径指向同一份输出文件。
+点击源码行可跳至对应页面或单元格，点击正文或选择单元格可反查源码。源码行列、页、工作表和单元格序号从 1 开始。源码列按 Unicode 标量计数。源码最多传输 128 个文件、合计 4 MiB，面板对超过 5000 行或 1 Mi 个 UTF-16 码元的文件暂停显示。
 
-```sh
-typst watch report.typ report.docx
-node server.mjs /absolute/path/to/report.docx
+| 输出 | 定位 | 局部更新和退回条件 |
+| --- | --- | --- |
+| PDF | Typst 文字片段的归一化矩形，最多 32768 个 | 重新打开 PDF。当前页指纹一致时跳过栅格化，否则离屏绘制当前页，只写入变化的 128 × 128 像素图块 |
+| DOCX | 按阅读顺序将最多 20000 个源码片段匹配到前 512 页正文和表格物理行。重复文字、浮动内容或换行可能近似或缺失 | 重新分页、离屏绘制当前页，逐像素比较后只更新变化图块。尚无段落级增量排版 |
+| XLSX | 最多 4096 个显式单元格，支持合并、excel.at。动态展开与原生表格可能缺失 | 同类型普通数字、文本原位更新，重绘活动表视口。公式、样式或结构变化、复杂部件、超过 8 MiB 的包或超过 256 处更新时重新打开 |
+
+每 250 毫秒检查一次版本。服务只保留当前快照和上一个版本到当前版本的工作簿差分。错过版本、校验失败或无法原位更新时重新取完整文件。页面的图块统计仅表示写到可见画布的范围。
+
+## 独立浏览器 SDK
+
+执行 `bash preview/package.sh /absolute/output` 生成 npm 压缩包。安装后把包内 site 整个目录按原结构托管在同源静态路径。容器需要明确高度。以下代码使用浏览器模块，适用于自有页面。
+
+```js
+import {createPreview} from '/viewer/index.js'
+const stage = document.querySelector('main')
+const view = createPreview(stage)
+stage.addEventListener('typst-source', e => console.log(e.detail))
+await view.open('report.pdf', await (await fetch('/report.pdf')).arrayBuffer())
+await view.setZoom(1.25)
+await view.refresh(await (await fetch('/report.pdf')).arrayBuffer())
+view.destroy()
 ```
 
-Excel 项目使用相同方式，将输出改为 report.xlsx。服务仅绑定本机，指定的输出文件可被本机其他进程读取。页面每 600 毫秒检查修改时间与大小，文件变化后重新打开。文件未生成时页面继续等待。编译错误请看 CLI，旧文件仍会显示。Word 只绘制当前页，重开时仍需全量分页。工作簿会话会重建。
+可向 open 或 refresh 额外传入配套服务 /revision 响应中的 map，再调用 jumpToSource。每次提交触发 typst-render，事件 detail 包含当前页和更新统计。被新请求取代的加载返回 null。Excel 的 patch 仅接受由同版本比较得出的安全更新，返回 false 时需 refresh。接口详见 site/index.d.ts。
 
 ## 验收边界
 
@@ -50,12 +62,12 @@ bash preview/fixtures.sh target/debug/typst "$e/examples"
 bash preview/assemble.sh "$e" "$e/examples"
 CJK_FONT="$e/cjk.ttf" MATH_FONT="$e/math.ttf" PREVIEW_STRICT=1 \
   node tests/preview/run.mjs "$e/examples" "$e/opendoc/packages/opendoc-viewer" "$e/opencalc/sdk/packages/sheet"
-node preview/server.mjs
+cargo +1.96.0 run --locked --manifest-path preview/Cargo.toml -- --site preview/site
 ```
 
 ## 依赖与授权
 
 - [Mozilla PDF.js](https://github.com/mozilla/pdf.js) 使用 pdfjs-dist 6.5.438，遵循 Apache-2.0。脚本、Worker、字符映射、标准字体和图像解码器随包提供，查看 PDF 不需要连接 CDN。
 
-- [OpenDoc 2e481b8](https://github.com/lihongjie0209/opendoc/commit/2e481b83a12e5554832b81dc72e8631bf7c95ced) 和 [OpenCalc 0efa6f6](https://github.com/lihongjie0209/opencalc/commit/0efa6f6198f279a48f9e09a43c6b645d6576c5b5) 来自 CasualOffice，遵循 Apache-2.0。此构建包含分节页码、跨页表头、图表字号和打印名称修复。包版本号沿用上游，复现请以提交号为准。
+- [OpenDoc dae631f](https://github.com/lihongjie0209/opendoc/commit/dae631f9afb0f89b1adf721e90375bd79eed2938) 和 [OpenCalc 0efa6f6](https://github.com/lihongjie0209/opencalc/commit/0efa6f6198f279a48f9e09a43c6b645d6576c5b5) 来自 CasualOffice，遵循 Apache-2.0。此构建包含分节页码、跨页表头、图表字号和打印名称修复。包版本号沿用上游，复现请以提交号为准。
 - 字体含 Noto Sans SC、Noto Sans Math 及引擎自带字体，授权文件位于 site/assets/licenses 及各引擎字体目录。

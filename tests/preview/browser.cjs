@@ -1,4 +1,4 @@
-// Run after starting preview/server.mjs. Use an isolated browser context.
+// Run after starting the Rust preview service. Use an isolated browser context.
 const { chromium } = require('playwright-core')
 const assert = require('node:assert/strict')
 const { mkdirSync } = require('node:fs')
@@ -40,16 +40,16 @@ async function smoke() {
     }
     for (const name of ['overview.xlsx','types.xlsx','matrix.xlsx']) {
       await select(name)
-      const grid = page.locator('opencalc-sheet')
+      const grid = page.frameLocator('main iframe').locator('opencalc-sheet')
       const state = await grid.evaluate(async el => {
         const wasm = (await el.ready).wasmApi()
         return [el.access,wasm.session_read_only(),JSON.parse(wasm.session_sheet_names())[0]]
       })
       assert.deepEqual(state,['view',true,{'overview.xlsx':'Orders','types.xlsx':'Dates & values','matrix.xlsx':'Data'}[name]])
       if (name === 'overview.xlsx') {
-        await page.getByText('Summary',{exact:true}).first().waitFor()
+        await page.frameLocator('main iframe').getByText('Summary',{exact:true}).first().waitFor()
         await page.screenshot({path:dir+'/excel.png'})
-        await page.getByText('Summary',{exact:true}).first().click()
+        await page.frameLocator('main iframe').getByText('Summary',{exact:true}).first().click()
       }
     }
     if (!process.env.ONLY_CALC) await select('review.docx')

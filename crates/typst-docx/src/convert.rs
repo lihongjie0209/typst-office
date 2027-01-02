@@ -32,7 +32,7 @@ use typst_library::text::{
     SmartQuoter, SmartQuotes, SpaceElem, StrikeElem, TextElem, UnderlineElem,
 };
 use typst_library::visualize::{ImageElem, Paint};
-use typst_syntax::Spanned;
+use typst_syntax::{Span, Spanned};
 
 use crate::model::OutlineEntry;
 use crate::{Cell, Node, RunStyle};
@@ -296,7 +296,7 @@ impl Converter<'_, '_> {
             }
             let mut body = self.inline(&prefix, styles, format)?;
             let mut runs = self.inline(&number, styles, format)?;
-            if let [Node::Text(text, style)] = runs.as_slice()
+            if let [Node::Text(text, style, _)] = runs.as_slice()
                 && text.as_str() == number.plain_text().as_str()
                 && let Ok(value) = text.parse::<i32>()
                 && value > 0
@@ -473,12 +473,12 @@ impl Converter<'_, '_> {
                 Some(case) => case.apply(&elem.text),
                 None => elem.text.to_string(),
             };
-            self.text(out, text, styles, format);
+            self.text(out, text, span, styles, format);
         } else if child.is::<SpaceElem>() {
-            self.text(out, " ".into(), styles, format);
+            self.text(out, " ".into(), span, styles, format);
         } else if let Some(elem) = child.to_packed::<HElem>() {
             if !elem.amount.is_zero() {
-                self.text(out, " ".into(), styles, format);
+                self.text(out, " ".into(), span, styles, format);
             }
         } else if let Some(elem) = child.to_packed::<SmartQuoteElem>() {
             let double = elem.double.get(styles);
@@ -493,7 +493,7 @@ impl Converter<'_, '_> {
             } else {
                 SmartQuotes::fallback(double)
             };
-            self.text(out, quote.into(), styles, format);
+            self.text(out, quote.into(), span, styles, format);
         } else if let Some(elem) = child.to_packed::<UnderlineElem>() {
             out.extend(self.inline(
                 &elem.body,
@@ -566,7 +566,7 @@ impl Converter<'_, '_> {
                     };
                     if !supplement.is_empty() {
                         let mut body = self.inline(&supplement, styles, format)?;
-                        self.text(&mut body, "\u{a0}".into(), styles, format);
+                        self.text(&mut body, "\u{a0}".into(), span, styles, format);
                         out.push(Node::InternalLink { dest, body });
                     }
                     // Physical page numbers are only available after Word lays
@@ -587,7 +587,7 @@ impl Converter<'_, '_> {
             let mut body = self.inline(&elem.body, styles, format)?;
             // Keep the localized supplement clickable and outside the field.
             // Only the numeric suffix is replaced when Word updates it.
-            if let Some(Node::Text(last, style)) = body.last_mut() {
+            if let Some(Node::Text(last, style, _)) = body.last_mut() {
                 let start = last.rfind('\u{a0}').map_or(0, |i| i + '\u{a0}'.len_utf8());
                 let suffix = &last[start..];
                 if !suffix.is_empty()
@@ -781,7 +781,7 @@ impl Converter<'_, '_> {
                     "{} exported as plain text in DOCX",
                     child.elem().name()
                 ));
-                self.text(out, text.to_string(), styles, format);
+                self.text(out, text.to_string(), span, styles, format);
             }
         }
         Ok(())
@@ -791,6 +791,7 @@ impl Converter<'_, '_> {
         &mut self,
         out: &mut Vec<Node>,
         text: String,
+        span: Span,
         styles: StyleChain,
         format: Format,
     ) {
@@ -824,12 +825,15 @@ impl Converter<'_, '_> {
             ..RunStyle::default()
         };
         apply_fonts(&mut style, styles, self.engine);
-        if let Some(Node::Text(previous, previous_style)) = out.last_mut()
+        if let Some(Node::Text(previous, previous_style, spans)) = out.last_mut()
             && *previous_style == style
         {
+            let start = previous.len();
             previous.push_str(&text);
+            spans.push((start..previous.len(), span));
         } else {
-            out.push(Node::Text(text, style));
+            let spans = vec![(0..text.len(), span)];
+            out.push(Node::Text(text, style, spans));
         }
     }
 }
