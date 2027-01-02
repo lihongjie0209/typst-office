@@ -1,0 +1,52 @@
+name: Office WASM preview
+on:
+  push:
+    branches: [main]
+    paths: ['preview/**', 'tests/preview/**', '.github/workflows/preview.yml', 'crates/typst-docx/**', 'crates/typst-xlsx/**', 'tests/office-code/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      PREVIEW_STRICT: 1
+      PREVIEW_RESULTS: preview-results
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+      - run: rustup toolchain install 1.96.0 --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: office-preview
+      - name: Build the pinned read-only engines
+        run: bash preview/build.sh "$RUNNER_TEMP/engines"
+      - name: Compile examples and bundle the local viewer
+        run: |
+          cargo +1.96.0 build --locked -p typst-cli
+          bash preview/fixtures.sh target/debug/typst "$RUNNER_TEMP/examples"
+          bash preview/assemble.sh "$RUNNER_TEMP/engines" "$RUNNER_TEMP/examples"
+      - name: Verify Word pages, spreadsheet values, chart scale and print scope
+        run: |
+          e="$RUNNER_TEMP/engines"
+          CJK_FONT="$e/cjk.ttf" MATH_FONT="$e/math.ttf" node tests/preview/run.mjs \
+            "$RUNNER_TEMP/examples" "$e/opendoc/packages/opendoc-viewer" "$e/opencalc/sdk/packages/sheet"
+      - name: Test the read-only browser and worksheet navigation
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" --ignore-scripts --no-audit --no-fund playwright-core@1.65.1
+          node preview/server.mjs &
+          trap 'kill $!' EXIT
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" CHROME="$(command -v google-chrome)" node tests/preview/browser.cjs
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: office-wasm-preview
+          path: |
+            preview/site
+            preview/server.mjs
+            preview/README.md
+            preview-results
+            LICENSE
+            NOTICE

@@ -1,5 +1,7 @@
 # Typst Office
 
+See the [local read-only WASM demo](https://github.com/lihongjie0209/typst-office/tree/main/preview) for Word and Excel preview, including how to follow Typst watch output.
+
 Community fork of [Typst](https://github.com/typst/typst) with native
 DOCX and XLSX export. Download a package from the
 [releases page](https://github.com/lihongjie0209/typst-office/releases).
