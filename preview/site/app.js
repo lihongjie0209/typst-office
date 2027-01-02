@@ -4,13 +4,59 @@ const scale = el('#scale'), stage = el('main'), sheet = el('section'), doc = el(
 const canvas = el('canvas')
 let revision = 0, page = 0, current = '', worker, grid, tag, live
 const fail = error => status.textContent = '预览失败 · ' + String(error).slice(0,180)
+let pdf, pendingPdf
+function releasePdf() {
+  pdf?.destroy()
+  pdf = undefined
+}
 function show(name, isDoc) {
+  if (!isPdf(name)) releasePdf()
   doc.hidden = el('#tools').hidden = !isDoc
   sheet.hidden = isDoc
   if (current !== name) stage.scrollTop = stage.scrollLeft = 0
   el('#name').textContent = current = name
 }
+const isPdf = name => /\.pdf$/i.test(name)
+function pager(name, next, count) {
+  show(name,true)
+  if (page !== next) stage.scrollTop = 0
+  page = next
+  el('#pages').textContent = (page+1) + ' / ' + count
+  el('#prev').disabled = page === 0
+  el('#next').disabled = page === count - 1
+}
+async function drawPdf(id, name, bytes, target) {
+  const valid = () => id === revision
+  let task
+  try {
+    const {openPdf,renderPdf} = await import('./pdf.js')
+    if (!valid()) return
+    task = bytes ? openPdf(bytes) : pdf
+    if (bytes) pendingPdf = task
+    const ratio = Math.min(devicePixelRatio,2)
+    const frame = await renderPdf(task,target,stage.clientWidth,parseInt(scale.value)/100,ratio,valid)
+    if (!valid()) return
+    if (bytes) {
+      releasePdf()
+      pdf = task
+    }
+    pager(name,frame.page,frame.count)
+    canvas.width = frame.canvas.width
+    canvas.height = frame.canvas.height
+    canvas.style.width = canvas.width / ratio + 'px'
+    canvas.getContext('2d').drawImage(frame.canvas,0,0)
+    status.textContent = 'PDF.js · 已渲染'
+  } catch (error) {
+    if (valid()) fail(error)
+  } finally {
+    if (task && task === pendingPdf) {
+      pendingPdf = undefined
+      if (task !== pdf) await task.destroy()
+    }
+  }
+}
 function draw(id, name, bytes, target) {
+  if (isPdf(name)) return drawPdf(id,name,bytes,target)
   if (!worker) {
     worker = new Worker('./doc.js', {type:'module'})
     worker.onerror = e => { fail(e.message); worker.terminate(); worker = undefined }
@@ -18,12 +64,7 @@ function draw(id, name, bytes, target) {
   worker.onmessage = ({data}) => {
     if (data.id !== revision || data.id !== id) return
     if (data.error) return fail(data.error)
-    show(name,true)
-    if (page !== data.page) stage.scrollTop = 0
-    page = data.page
-    el('#pages').textContent = (page+1) + ' / ' + data.count
-    el('#prev').disabled = page === 0
-    el('#next').disabled = page === data.count - 1
+    pager(name,data.page,data.count)
     canvas.width = data.w
     canvas.height = data.h
     canvas.style.width = data.w / pixelRatio + 'px'
@@ -35,7 +76,7 @@ function draw(id, name, bytes, target) {
     ratio:pixelRatio,width:stage.clientWidth},bytes?[bytes]:[])
 }
 function redraw(target) {
-  if (!doc.hidden && worker) draw(++revision,current,null,target)
+  if (!doc.hidden && (worker || pdf)) draw(++revision,current,null,target)
 }
 el('#prev').onclick = () => redraw(page-1)
 el('#next').onclick = () => redraw(page+1)
@@ -46,12 +87,14 @@ onresize = () => { clearTimeout(timer); if (scale.value === '0') timer = setTime
 let opening = Promise.resolve()
 async function load(name, getBytes) {
   const id = ++revision
+  pendingPdf?.destroy()
+  pendingPdf = undefined
   status.textContent = '加载中…'
   try {
     const bytes = await getBytes()
     if (revision !== id) return
-    if (/\.docx$/i.test(name)) return draw(id,name,bytes,name === current ? page : 0)
-    if (!/\.xlsx$/i.test(name)) throw Error('请选择 DOCX 或 XLSX')
+    if (isPdf(name) || /\.docx$/i.test(name)) return draw(id,name,bytes,name === current ? page : 0)
+    if (!/\.xlsx$/i.test(name)) throw Error('请选择 PDF、DOCX 或 XLSX')
     // Serialize workbook replacement. Never let a slower open finish after a newer one.
     opening = opening.catch(()=>{}).then(async () => {
       await import('./assets/calc/embed.js')
@@ -107,6 +150,6 @@ live = await fetch('/config').then(r=>r.json()).then(c=>c.name).catch(()=>null)
 if (live) {
   sample.add(new Option('跟随编译输出','live'),0)
   sample.value = 'live'
-  setInterval(poll,600)
+  setInterval(poll,isPdf(live) ? 250 : 600)
 }
 sample.onchange()

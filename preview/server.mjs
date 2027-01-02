@@ -2,12 +2,33 @@
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, resolve, basename } from 'node:path'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('./site/', import.meta.url))
-const output = process.argv[2]
-if (output && !/\.(docx|xlsx)$/i.test(output)) throw Error('Expected a DOCX or XLSX output path')
-const mime = { '.html':'text/html', '.js':'text/javascript', '.css':'text/css',
+let output = process.argv[2]
+// Only command-line inputs may start a compiler. Never accept paths over HTTP.
+if (output && /\.typ$/i.test(output)) {
+  const source = resolve(output)
+  await stat(source)
+  const dir = mkdtempSync(resolve(tmpdir(), 'typst-preview-'))
+  output = resolve(dir, basename(source).slice(0,-4) + '.pdf')
+  const child = spawn(process.env.TYPST_BIN || 'typst', ['watch',source,output],
+    {stdio:['ignore','inherit','inherit']})
+  process.on('exit', () => {
+    child.kill()
+    rmSync(dir,{recursive:true,force:true})
+  })
+  child.on('error', error => { console.error(error.message); process.exit(1) })
+  child.on('exit', code => process.exit(code ?? 1))
+  for (const signal of ['SIGINT','SIGTERM']) {
+    process.once(signal, () => process.exit(0))
+  }
+}
+if (output && !/\.(docx|xlsx|pdf)$/i.test(output)) throw Error('Expected a .typ, PDF, DOCX or XLSX file')
+const mime = { '.html':'text/html', '.mjs':'text/javascript', '.pdf':'application/pdf', '.js':'text/javascript', '.css':'text/css',
   '.wasm':'application/wasm', '.json':'application/json', '.ttf':'font/ttf',
   '.woff2':'font/woff2', '.svg':'image/svg+xml', '.png':'image/png' }
 const host = '127.0.0.1:' + Number(process.env.PORT || 4717)

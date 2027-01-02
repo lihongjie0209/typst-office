@@ -21,9 +21,13 @@ cp "$engines/cjk.ttf" "$stage/"
 cp "$engines/math.ttf" "$stage/"
 cp "$engines/math-OFL.txt" "$stage/licenses/NotoSansMath.txt"
 cp "$engines/OFL.txt" "$stage/licenses/NotoSansSC.txt"
+mkdir -p "$stage/pdf"
+tar xzf "$engines/pdfjs.tgz" --strip-components=1 -C "$stage/pdf" \
+  package/LICENSE package/build/pdf{,.worker,.renderer}.min.mjs \
+  package/cmaps package/standard_fonts package/wasm package/iccs
 test -s "$stage/calc/editor.core.js"
 test -s "$stage/doc/pkg/opendoc_viewer_bg.wasm"
 mkdir -p site/samples
-cp "$samples"/{chapters,table-header,review}.docx "$samples"/{types,matrix,overview}.xlsx site/samples/
+cp "$samples/report.pdf" "$samples"/{chapters,table-header,review}.docx "$samples"/{types,matrix,overview}.xlsx site/samples/
 rm -rf site/assets
 mv "$stage" site/assets

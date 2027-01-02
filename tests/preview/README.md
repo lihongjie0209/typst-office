@@ -31,3 +31,9 @@ For the fork builds use the commands in [the demo guide](../../preview/README.md
 no missing glyphs in the math sample with `MATH_FONT` supplied. Page counts are
 reported separately from failures. To test navigation, install playwright-core,
 start the demo server and run `CHROME=/path/to/chrome node tests/preview/browser.cjs`.
+
+The browser smoke test also renders the two-page PDF sample and changes the zoom.
+Run `TYPST_BIN=/path/to/typst CHROME=/path/to/chrome node tests/preview/watch.cjs`
+with playwright-core available to Node. It starts a separate server on port 4728,
+edits an imported file, checks that page two refreshes in place, introduces a
+compilation error, then verifies recovery to a one-page document.

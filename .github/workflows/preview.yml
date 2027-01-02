@@ -39,7 +39,9 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/pw" --ignore-scripts --no-audit --no-fund playwright-core@1.65.1
           node preview/server.mjs &
           trap 'kill $!' EXIT
-          NODE_PATH="$RUNNER_TEMP/pw/node_modules" CHROME="$(command -v google-chrome)" node tests/preview/browser.cjs
+          export NODE_PATH="$RUNNER_TEMP/pw/node_modules" CHROME="$(command -v google-chrome)"
+          node tests/preview/browser.cjs
+          TYPST_BIN="$PWD/target/debug/typst" node tests/preview/watch.cjs
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: office-wasm-preview
@@ -47,6 +49,7 @@ jobs:
             preview/site
             preview/server.mjs
             preview/README.md
+            preview/report.typ
             preview-results
             LICENSE
             NOTICE

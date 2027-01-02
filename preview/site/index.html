@@ -9,6 +9,7 @@
   <strong><i>T</i> Typst Office</strong>
   <select id="sample" aria-label="示例">
     <option value="review.docx">季度报告 · Word</option>
+    <option value="report.pdf">排版样张 · PDF</option>
     <option value="chapters.docx">分节页码 · Word</option>
     <option value="table-header.docx">跨页表格 · Word</option>
     <option value="overview.xlsx">销售分析 · Excel</option>
@@ -16,7 +17,7 @@
     <option value="matrix.xlsx">透视表 · Excel</option>
     <option value="" disabled>本地文件</option>
   </select>
-  <button id="choose">打开文件</button><input type="file" hidden id="file" accept=".docx,.xlsx">
+  <button id="choose">打开文件</button><input type="file" hidden id="file" accept=".docx,.xlsx,.pdf">
   <span class="tag">只读</span>
 </header>
 <nav><b id="name"></b>
@@ -26,6 +27,6 @@
   </div>
 </nav>
 <main><article hidden><canvas></canvas></article><section hidden></section></main>
-<footer><span id="status" role="status"></span><small>本地 WASM 预览 · 分页和图表以 Office 为准</small></footer>
+<footer><span id="status" role="status"></span><small>本地只读预览 · Word 和 Excel 排版以 Office 为准</small></footer>
 <script type="module" src="app.js"></script>
 </html>
