@@ -54,7 +54,7 @@ for (const [name, expected] of Object.entries(pages)) {
       result.pages = doc.pageCount;
       assert.ok(doc.pageCount > 0);
       if (doc.pageCount !== expected) {
-        result.differences.push(`Word has ${expected} page(s), viewer has ${doc.pageCount}`);
+        result.differences.push(`Word has ${expected} page${expected === 1 ? "" : "s"}, viewer has ${doc.pageCount}`);
       }
       for (let i = 0; i < doc.pageCount; i++) {
         savePng(result, `${name}-${i + 1}.png`, doc.renderPagePng(i, { dpi: 96 }));
@@ -128,6 +128,10 @@ await workbook("overview", ["Orders", "Summary"], result => {
   const { items } = JSON.parse(calc.session_chart_items(0, 0, 0, 0, 7200, 4320));
   const labels = items.filter(item => item.text).map(item => item.text);
   assert.ok(labels.some(t => t.content === "Orders") && labels.some(t => t.content === "City"));
+  if (process.env.PREVIEW_STRICT) {
+    const tick = labels.find(t => t.content === "50");
+    assert.ok(tick && tick.rect.x + tick.rect.w <= 7200, "Clipped secondary axis tick");
+  }
   result.chartScale = labels.map(t => t.font_pt * 20 / t.rect.h);
   if (result.chartScale.some(scale => !(Math.abs(scale - 1) < 0.01))) {
     result.differences.push("Chart text size differs from its line box");

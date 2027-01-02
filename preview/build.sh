@@ -13,7 +13,7 @@ fetch() {
   test "$(git -C "$1" rev-parse HEAD)" = "$2"
   git -C "$1" diff --quiet HEAD --
 }
-fetch opencalc 8855729a64094c9211bb20d14f8db993b4a8ce0f
+fetch opencalc 0efa6f6198f279a48f9e09a43c6b645d6576c5b5
 fetch opendoc 2e481b83a12e5554832b81dc72e8631bf7c95ced
 download() {
   curl -fLsS --retry 3 "$1" -o "$2"

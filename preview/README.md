@@ -43,5 +43,5 @@ node preview/server.mjs
 
 ## 依赖与授权
 
-- [OpenDoc 2e481b8](https://github.com/lihongjie0209/opendoc/commit/2e481b83a12e5554832b81dc72e8631bf7c95ced) 和 [OpenCalc 8855729](https://github.com/lihongjie0209/opencalc/commit/8855729a64094c9211bb20d14f8db993b4a8ce0f) 来自 CasualOffice，遵循 Apache-2.0。此构建包含分节页码、跨页表头、图表字号和打印名称修复。包版本号沿用上游，复现请以提交号为准。
+- [OpenDoc 2e481b8](https://github.com/lihongjie0209/opendoc/commit/2e481b83a12e5554832b81dc72e8631bf7c95ced) 和 [OpenCalc 0efa6f6](https://github.com/lihongjie0209/opencalc/commit/0efa6f6198f279a48f9e09a43c6b645d6576c5b5) 来自 CasualOffice，遵循 Apache-2.0。此构建包含分节页码、跨页表头、图表字号和打印名称修复。包版本号沿用上游，复现请以提交号为准。
 - 字体含 Noto Sans SC、Noto Sans Math 及引擎自带字体，授权文件位于 site/assets/licenses 及各引擎字体目录。
