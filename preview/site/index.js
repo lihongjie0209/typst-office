@@ -78,7 +78,7 @@ function sheetEngine(stage) {
 }
 
 export function createPreview(stage) {
-  let state=null, engine, article, canvas, pixels, mark
+  let state=null, engine, article, canvas, pixels, mark, paintKey, lastRatio
   let generation=0, destroyed=false, anchors=[], map=null
   const reveal = point => {
     if (point) stage.dispatchEvent(new CustomEvent('typst-source',{detail:point}))
@@ -112,6 +112,7 @@ export function createPreview(stage) {
       const bytes=data instanceof Blob ? new Uint8Array(await data.arrayBuffer())
         : data==null ? null : new Uint8Array(data).slice()
       if (!current()) return null
+      if (bytes && format==='docx' && (bytes[0]!==80 || bytes[1]!==75 || bytes[2]!==3 || bytes[3]!==4)) throw Error('Expected DOCX package')
       if (!bytes && (!engine || format==='xlsx')) throw Error('Expected paged document')
       let result, skipped=false
       const ratio=window.devicePixelRatio||1, width=stage.clientWidth
@@ -126,12 +127,14 @@ export function createPreview(stage) {
         const task=next||engine
         const count=(await task.promise).numPages
         if (!current()) return null
-        skipped=!!(bytes && refresh && page<=count && map?.pages?.[page-1] &&
+        skipped=!!(bytes && refresh && page<=count && ratio===lastRatio && map?.pages?.[page-1] &&
           map.pages[page-1]===newMap?.pages?.[page-1] && zoom===state.zoom && page===state.page)
         result=skipped ? {page:page-1,count} : await pdf.renderPdf(task,page-1,width,zoom,ratio,current)
       } else {
         if (bytes) next=wordEngine()
-        result=await (next||engine).render({bytes,page:page-1,scale:zoom,width,ratio,locate:!!bytes && !!locations.length})
+        result=await (next||engine).render({bytes,page:page-1,scale:zoom,width,ratio,locate:!!bytes && !!locations.length,
+          previousKey:refresh ? paintKey : null})
+        skipped=result?.skipped
       }
       if (!current()) return null
       let updatedTiles=0,totalTiles=0
@@ -158,6 +161,8 @@ export function createPreview(stage) {
           totalTiles=diff.totalTiles
         }
       }
+      paintKey=result?.key
+      lastRatio=ratio
       if (next) {
         engine?.destroy()
         engine=next

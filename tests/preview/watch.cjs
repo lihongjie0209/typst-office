@@ -35,7 +35,7 @@ async function checkPages(page, edit, diagnostics) {
   await page.waitForFunction(()=>document.querySelector('.source-lines').textContent.includes('Other page'))
   const reused=await page.evaluate(()=>window.rendered)
   assert.equal(reused.updatedTiles,0)
-  if (diff.format==='pdf') assert.ok(reused.skipped)
+  assert.ok(reused.skipped,diff.format+' did not reuse page')
   const latest = await pixels()
   edit('#undefinedFunction()')
   for (let i=0;i<50 && !diagnostics().includes('undefinedFunction');i++) await page.waitForTimeout(100)
