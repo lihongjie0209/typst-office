@@ -1,5 +1,10 @@
-//! Conservative, all-or-nothing patches for static Typst workbooks.
-use std::collections::BTreeMap;
+//! Conservative, all-or-nothing input patches for Typst workbooks.
+
+// Keep the accepted expression grammar in sync with the exporter.
+#[path = "../../crates/typst-xlsx/src/formula.rs"]
+mod formula;
+
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read};
 
 use roxmltree::{Document, Node, ParsingOptions};
@@ -12,6 +17,12 @@ const STRINGS: &str = "xl/sharedStrings.xml";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 type Parts = BTreeMap<String, String>;
 
+#[derive(Default)]
+struct Patch {
+    inputs: Vec<Value>,
+    cache_changed: bool,
+}
+
 /// Return one-based cell updates in workbook order, or request a full reload.
 /// Even an unchanged sheet can reference changed strings, so visit every sheet.
 pub fn delta(old: &[u8], new: &[u8]) -> Option<Vec<Value>> {
@@ -19,8 +30,8 @@ pub fn delta(old: &[u8], new: &[u8]) -> Option<Vec<Value>> {
     let mut new = unpack(new)?;
     let before = strings(old.remove(STRINGS))?;
     let after = strings(new.remove(STRINGS))?;
-    let paths = worksheets(&old)?;
-    let mut changes = vec![];
+    let (paths, sheets) = worksheets(&old)?;
+    let mut patch = Patch::default();
     for (index, path) in paths.into_iter().enumerate() {
         diff_sheet(
             index + 1,
@@ -28,7 +39,8 @@ pub fn delta(old: &[u8], new: &[u8]) -> Option<Vec<Value>> {
             &new.remove(&path)?,
             &before,
             &after,
-            &mut changes,
+            &sheets,
+            &mut patch,
         )?;
     }
 
@@ -50,7 +62,11 @@ pub fn delta(old: &[u8], new: &[u8]) -> Option<Vec<Value>> {
     {
         return None;
     }
-    Some(changes)
+    // A cache-only change has no input that would trigger dependency updates.
+    if patch.inputs.is_empty() && patch.cache_changed {
+        return None;
+    }
+    Some(patch.inputs)
 }
 
 fn unpack(bytes: &[u8]) -> Option<Parts> {
@@ -85,11 +101,22 @@ fn parse(xml: &str) -> Option<Document<'_>> {
     Document::parse_with_options(xml, options).ok()
 }
 
-fn worksheets(parts: &Parts) -> Option<Vec<String>> {
+fn worksheets(parts: &Parts) -> Option<(Vec<String>, HashSet<String>)> {
     let book = parse(parts.get("xl/workbook.xml")?)?;
     let rels = parse(parts.get("xl/_rels/workbook.xml.rels")?)?;
     let mut paths = vec![];
+    let mut names = HashSet::new();
+    if book.descendants().any(|n| {
+        n.has_tag_name("calcPr")
+            && (n.attribute("calcMode").is_some_and(|mode| mode != "auto")
+                || n.attribute("iterate").is_some_and(|v| v != "0" && v != "false"))
+    }) {
+        return None;
+    }
     for sheet in book.descendants().filter(|n| n.has_tag_name("sheet")) {
+        if !names.insert(sheet.attribute("name")?.to_lowercase()) {
+            return None;
+        }
         let id = sheet.attribute((REL, "id"))?;
         let rel = rels
             .root_element()
@@ -106,7 +133,7 @@ fn worksheets(parts: &Parts) -> Option<Vec<String>> {
         }
         paths.push(format!("xl/{target}"));
     }
-    (!paths.is_empty()).then_some(paths)
+    (!paths.is_empty()).then_some((paths, names))
 }
 
 fn strings(xml: Option<String>) -> Option<Vec<String>> {
@@ -145,26 +172,48 @@ fn diff_sheet(
     new: &str,
     before: &[String],
     after: &[String],
-    changes: &mut Vec<Value>,
+    sheets: &HashSet<String>,
+    patch: &mut Patch,
 ) -> Option<()> {
     let left = parse(old)?;
     let right = parse(new)?;
     if left.descendants().any(|n| {
         matches!(
             n.tag_name().name(),
-            "f" | "conditionalFormatting" | "autoFilter" | "extLst" | "sheetProtection"
+            "conditionalFormatting" | "autoFilter" | "extLst" | "sheetProtection"
         )
     }) {
         return None;
     }
 
+    // Formula text, position and attributes must match byte-for-byte. Only
+    // plain local A1 expressions can use OpenCalc's kept dependency graph.
+    for f in left.descendants().filter(|n| n.has_tag_name("f")) {
+        let cell = f.parent_element()?;
+        let expression = f.text()?;
+        let upper = expression.to_ascii_uppercase();
+        if !cell.has_tag_name("c")
+            || cell.first_element_child()? != f
+            || f.attributes().next().is_some()
+            || f.children().count() != 1
+            || !matches!(cell.attribute("t").unwrap_or("n"), "n" | "str" | "b")
+            || formula::validate(expression, sheets).is_err()
+            || upper.contains("NOW(")
+            || upper.contains("TODAY(")
+        {
+            return None;
+        }
+    }
     // Compare all XML outside value text verbatim. This preserves references,
     // styles, types, row/column layout and even blank cells.
     let mut a = 0;
     let mut b = 0;
     let mut prev = (0, 0);
-    let mut values = right.descendants().filter(|n| n.has_tag_name("v"));
-    for v in left.descendants().filter(|n| n.has_tag_name("v")) {
+    // An uncached Typst formula has an empty <v></v>. Leave such elements
+    // in the verbatim comparison rather than expecting a child text node.
+    let has_value = |n: &Node| n.has_tag_name("v") && n.has_children();
+    let mut values = right.descendants().filter(has_value);
+    for v in left.descendants().filter(has_value) {
         let w = values.next()?;
         let cell = v.parent_element()?;
         let x = v.first_child()?.range();
@@ -192,6 +241,12 @@ fn diff_sheet(
 
         let first = v.text()?;
         let second = w.text()?;
+        if cell.first_element_child()?.has_tag_name("f") {
+            // A formula cache is a result, never an edit. Assigning it would
+            // silently replace the expression with a constant.
+            patch.cache_changed |= first != second;
+            continue;
+        }
         let value = match cell.attribute("t").unwrap_or("n") {
             "s" => {
                 let from = before.get(first.parse::<usize>().ok()?)?;
@@ -214,10 +269,12 @@ fn diff_sheet(
             }
             _ => return None,
         };
-        if changes.len() >= MAX_CHANGES {
+        if patch.inputs.len() >= MAX_CHANGES {
             return None;
         }
-        changes.push(json!({"sheet":sheet,"row":row,"col":col,"value":value}));
+        patch
+            .inputs
+            .push(json!({"sheet":sheet,"row":row,"col":col,"value":value}));
     }
     (values.next().is_none() && old.get(a..)? == new.get(b..)?).then_some(())
 }
@@ -312,10 +369,41 @@ mod tests {
             assert!(delta(&baseline, &workbook(&invalid, "", None)).is_none());
         }
         let formula = workbook(&cell.replace("<v>", "<f>123</f><v>"), "", None);
-        assert!(delta(&formula, &formula).is_none());
+        assert_eq!(delta(&formula, &formula), Some(vec![]));
         let chart = workbook(cell, "", Some("xl/charts/chart1.xml"));
         assert!(delta(&chart, &chart).is_none());
         assert!(delta(&baseline, b"broken zip").is_none());
+    }
+
+    #[test]
+    fn preserve_formula_chain_and_ignore_changed_cached_results() {
+        let cells = "<c r='A2'><v>3</v></c><c r='B2'><f>A2*2</f><v>6</v></c>\
+            <c r='C2' t='str'><f>SUM(A!A2:B2)</f><v></v></c>";
+        let old = workbook(cells, "", None);
+        let new = workbook(&cells.replace(">3<", ">4<").replace(">6<", ">8<"), "", None);
+        assert_eq!(
+            delta(&old, &new),
+            Some(vec![json!({"sheet":1,"row":2,"col":1,"value":4.0})])
+        );
+        for unsafe_edit in [
+            cells.replace("A2*2", "A2+2"),
+            cells.replace(">6<", ">8<"),
+            cells.replace("<f>", "<f t='shared'>"),
+        ] {
+            assert!(delta(&old, &workbook(&unsafe_edit, "", None)).is_none());
+        }
+    }
+
+    #[test]
+    fn unsupported_formulas_require_reopen_even_if_unchanged() {
+        for f in
+            ["NOW()", "today()", "RAND()", "[External]A!A1", "Missing!A1", "INDIRECT(A2)"]
+        {
+            let cells = format!("<c r='A2'><v>3</v></c><c r='B2'><f>{f}</f><v>9</v></c>");
+            let old = workbook(&cells, "", None);
+            let new = workbook(&cells.replace(">3<", ">4<"), "", None);
+            assert!(delta(&old, &new).is_none(), "{f}");
+        }
     }
 
     #[test]

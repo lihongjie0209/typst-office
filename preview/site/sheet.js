@@ -36,6 +36,7 @@ async function open(bytes, name) {
     if (!await grid.open(bytes, name)) return false
     await grid.configure({ access: 'view' })
     if (!wasm.session_read_only()) return false
+    editor.markSaved()
     sheetCount = JSON.parse(wasm.session_sheet_names()).length
     grid.inert = false
     editor.relayout()
@@ -65,7 +66,8 @@ async function jump(sheet, row, col) {
 }
 
 async function patch(changes) {
-  if (!sheetCount || !Array.isArray(changes)) return false
+  if (!sheetCount || !Array.isArray(changes) || changes.length > 256) return false
+  if (wasm.session_calculation_mode() !== 'auto' || wasm.session_needs_recalculation()) return false
   if (!changes.length) return true
   try {
     const edits = []
@@ -75,7 +77,8 @@ async function patch(changes) {
       if (!text && !Number.isFinite(value)) return false
       const at = [sheet - 1, row - 1, col - 1]
       const kind = text ? 'text' : 'number'
-      if (wasm.session_cell_value_kind(...at) !== kind) return false
+      if (wasm.session_cell_value_kind(...at) !== kind
+          || wasm.session_cell_input(...at).startsWith('=')) return false
       // OpenCalc's quote prefix preserves leading zeros and prevents formulas.
       edits.push({ at, kind, value, input: text ? "'" + value : String(value) })
     }
@@ -86,6 +89,8 @@ async function patch(changes) {
     wasm.session_set_read_only(false)
     try {
       for (const { at, kind, value, input } of edits) {
+        // WorkbookSession::edit walks the cached graph's transitive dirty
+        // set, including cross-sheet and range references, synchronously.
         wasm.session_set_cell(...at, input)
         const actual = wasm.session_cell_input(...at)
         if (wasm.session_cell_value_kind(...at) !== kind
@@ -93,6 +98,7 @@ async function patch(changes) {
           throw new Error('Cell value did not round-trip')
         }
       }
+      if (wasm.session_needs_recalculation()) throw new Error('Recalculation incomplete')
     } catch (error) {
       while (wasm.session_can_undo()) wasm.session_undo()
       throw error
@@ -101,10 +107,9 @@ async function patch(changes) {
       wasm.session_clear_history()
       editor.markSaved()
     }
-    if (edits.some(({ at }) => at[0] === editor.state.sheet)) {
-      editor.invalidateGrowth()
-      editor.draw()
-    }
+    // An edit on another sheet can still change the visible formula results.
+    editor.invalidateGrowth()
+    editor.draw()
     return wasm.session_read_only()
   } catch {
     // The host will reopen the complete workbook on any unsupported edit.

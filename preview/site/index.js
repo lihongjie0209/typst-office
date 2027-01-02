@@ -1,3 +1,4 @@
+import {virtualize} from './virtual.js'
 import {paint} from './tiles.js'
 
 function wordEngine() {
@@ -15,6 +16,7 @@ function wordEngine() {
     pending.clear()
   }
   return {
+    decide(id,accept) { worker.postMessage({id,accept}) },
     render(args) {
       return new Promise((resolve,reject)=>{
         pending.set(++id,{resolve,reject})
@@ -78,23 +80,25 @@ function sheetEngine(stage) {
 }
 
 export function createPreview(stage) {
-  let state=null, engine, article, canvas, pixels, mark, paintKey, lastRatio
+  let state=null, engine, article, canvas, mark, scroll
+  const rasters=new WeakMap()
   let generation=0, destroyed=false, anchors=[], map=null
   const reveal = point => {
     if (point) stage.dispatchEvent(new CustomEvent('typst-source',{detail:point}))
   }
   function pick(event) {
-    const r=canvas.getBoundingClientRect()
+    const r=event.currentTarget.getBoundingClientRect()
+    const page=Number(event.currentTarget.dataset.page)
     const x=(event.clientX-r.left)/r.width, y=(event.clientY-r.top)/r.height
-    reveal(anchors.find(p=>p.page===state.page && p.x<=x && x<=p.x+p.w && p.y<=y && y<=p.y+p.h))
+    reveal(anchors.find(p=>p.page===page && p.x<=x && x<=p.x+p.w && p.y<=y && y<=p.y+p.h))
   }
-  function highlight(p) {
+  function highlight(p,target) {
     mark?.remove()
     mark=document.createElement('div')
     mark.style.cssText='position:absolute;pointer-events:none;background:#1cbfa638;outline:1px solid #0a907c'
-    const {offsetLeft:x,offsetTop:y,offsetWidth:w,offsetHeight:h}=canvas
+    const {offsetLeft:x,offsetTop:y,offsetWidth:w,offsetHeight:h}=target
     Object.assign(mark.style,{left:x+p.x*w+'px',top:y+p.y*h+'px',width:p.w*w+'px',height:p.h*h+'px'})
-    article.append(mark)
+    target.parentElement.append(mark)
     mark.scrollIntoView({block:'nearest',inline:'nearest'})
   }
   function commit(next) {
@@ -102,21 +106,73 @@ export function createPreview(stage) {
     stage.dispatchEvent(new CustomEvent('typst-render',{detail:state}))
     return state
   }
-  async function display(name,data,newMap,refresh,page,zoom) {
+  function draw(target,result,ratio,continuous) {
+    const old=rasters.get(target)
+    let totalTiles=old?.totalTiles, updatedTiles=0, pixels=old?.pixels
+    if (!result.skipped) {
+      target.style.height=''
+      let previous=old?.pixels
+      if (!previous && old && continuous) {
+        const data=target.getContext('2d').getImageData(0,0,target.width,target.height).data
+        previous=new Uint32Array(data.buffer)
+      }
+      const diff=paint(target,result,previous,ratio)
+      totalTiles=diff.totalTiles
+      updatedTiles=diff.updatedTiles
+      // Only retain the current single-page pixel buffer. Virtual pages
+      // already own their canvas and must be collectible upon eviction.
+      if (!continuous) pixels=diff.pixels
+    }
+    target.dataset.page=result.page+1
+    target.onclick=pick
+    rasters.set(target,{ratio,key:result.key,totalTiles,pixels})
+    return {totalTiles,updatedTiles}
+  }
+  function mountScroll(task,initial,{page,count,sizes},format,width,zoom,ratio,offset) {
+    const estimate={width:initial.width/ratio,height:initial.height/ratio}
+    return virtualize(stage,{
+      page:page+1,count,initialCanvas:initial,offset,
+      getSize(page) {
+        const size=sizes?.[page-1]
+        if (!size) return estimate
+        const {widthPt:w,heightPt:h}=size
+        const scale=zoom || Math.min(2,(width-44)*72/(96*w))
+        const factor=Math.min(96*Math.max(0.1,scale)*ratio/72,Math.sqrt(14000000/(w*h)))
+        return {width:Math.ceil(w*factor)/ratio,height:Math.ceil(h*factor)/ratio}
+      },
+      async render(page,signal) {
+        const frame=format==='pdf'
+          ? await (await import('./pdf.js')).renderPdf(task,page-1,width,zoom,ratio,()=>!signal.aborted)
+          : await task.render({page:page-1,width,scale:zoom,ratio})
+        if (!frame || signal.aborted) return null
+        const target=document.createElement('canvas')
+        draw(target,frame,ratio,true)
+        return target
+      },
+      onPage(page) {
+        mark?.remove()
+        commit({...state,page,skipped:false,updatedTiles:0,totalTiles:0})
+      },
+      onError(error) { stage.dispatchEvent(new CustomEvent('typst-error',{detail:error})) }
+    })
+  }
+  async function display(name,data,newMap,refresh,page,zoom,continuous=false) {
     if (destroyed) throw Error('Preview destroyed')
     const format=name.split('.').pop().toLowerCase()
     if (!['xlsx','pdf','docx'].includes(format)) throw Error('Unsupported format')
     const id=++generation, current=()=>id===generation
-    let next
+    let next, decision, accepted=false
     try {
       const bytes=data instanceof Blob ? new Uint8Array(await data.arrayBuffer())
         : data==null ? null : new Uint8Array(data).slice()
       if (!current()) return null
       if (bytes && format==='docx' && (bytes[0]!==80 || bytes[1]!==75 || bytes[2]!==3 || bytes[3]!==4)) throw Error('Expected DOCX package')
       if (!bytes && (!engine || format==='xlsx')) throw Error('Expected paged document')
-      let result, skipped=false
       const ratio=window.devicePixelRatio||1, width=stage.clientWidth
       const locations=newMap?.locations||[]
+      const retained=scroll ? scroll.canvas(page) : canvas
+      const previous=retained && rasters.get(retained)
+      let result
       if (format==='xlsx') {
         next=sheetEngine(stage)
         await next.open(bytes,name)
@@ -127,55 +183,62 @@ export function createPreview(stage) {
         const task=next||engine
         const count=(await task.promise).numPages
         if (!current()) return null
-        skipped=!!(bytes && refresh && page<=count && ratio===lastRatio && map?.pages?.[page-1] &&
-          map.pages[page-1]===newMap?.pages?.[page-1] && zoom===state.zoom && page===state.page)
-        result=skipped ? {page:page-1,count} : await pdf.renderPdf(task,page-1,width,zoom,ratio,current)
+        const reuse=refresh && page<=count && ratio===previous?.ratio && map?.pages?.[page-1] &&
+          map.pages[page-1]===newMap?.pages?.[page-1] && zoom===state.zoom && page===state.page
+        result=reuse ? {page:page-1,count,skipped:true} : await pdf.renderPdf(task,page-1,width,zoom,ratio,current)
       } else {
-        if (bytes) next=wordEngine()
-        result=await (next||engine).render({bytes,page:page-1,scale:zoom,width,ratio,locate:!!bytes && !!locations.length,
-          previousKey:refresh ? paintKey : null})
-        skipped=result?.skipped
+        if (bytes && !refresh) next=wordEngine()
+        const task=next||engine
+        result=await task.render({bytes,page:page-1,scale:zoom,width,ratio,continuous,
+          locate:!!bytes && !!locations.length,previousKey:refresh ? previous?.key : null})
+        if (bytes && result) decision=ok=>task.decide(result.id,ok)
       }
       if (!current()) return null
-      let updatedTiles=0,totalTiles=0
+      const points=result?.boxes ? alignWord(locations,result.boxes) : locations
+      const offset=continuous && scroll && refresh ? scroll.offset() : 0
+      mark?.remove()
+      scroll?.destroy()
+      scroll=null
+      let diff={updatedTiles:0,totalTiles:0}
       if (format==='xlsx') {
         next.frame.contentWindow.onCell=cell=>reveal(anchors.find(p=>
           p.sheet===cell.sheet && p.row===cell.row && p.col===cell.col))
         article?.remove()
-        article=canvas=pixels=null
+        article=canvas=null
       } else {
-        if (!article) {
+        const target=retained||document.createElement('canvas')
+        diff=draw(target,result,ratio,continuous)
+        if (continuous) {
+          article?.remove()
+          article=canvas=null
+          scroll=mountScroll(next||engine,target,result,format,width,zoom,ratio,offset)
+        } else if (!article) {
           article=document.createElement('article')
           article.style.position='relative'
-          canvas=document.createElement('canvas')
-          canvas.onclick=pick
+          canvas=target
           article.append(canvas)
           stage.append(article)
-        }
-        mark?.remove()
-        if (skipped) totalTiles=state.totalTiles
-        else {
-          const diff=paint(canvas,result,pixels,ratio)
-          pixels=diff.pixels
-          updatedTiles=diff.updatedTiles
-          totalTiles=diff.totalTiles
+          stage.scrollTop=0
         }
       }
-      paintKey=result?.key
-      lastRatio=ratio
       if (next) {
         engine?.destroy()
         engine=next
         next=null
-        map=newMap
-        anchors=result?.boxes ? alignWord(locations,result.boxes) : locations
       }
+      if (bytes) {
+        map=newMap
+        anchors=points
+      }
+      accepted=true
       return commit({name,format,zoom,page:result?result.page+1:0,pageCount:result?.count||0,
-        updatedTiles,totalTiles,skipped,updatedCells:null,missing:result?.missing||0})
+        ...diff,continuous,skipped:!!result?.skipped,updatedCells:null,missing:result?.missing||0,
+        reusedPages:result?.stats?.reusedPages||0})
     } catch (err) {
       if (current()) throw err
       return null
     } finally {
+      decision?.(accepted)
       next?.destroy()
     }
   }
@@ -184,7 +247,7 @@ export function createPreview(stage) {
     open:(name,data,map)=>display(name,data,map,false,1,1),
     async refresh(data,map) {
       if (!state) throw Error('No document')
-      return display(state.name,data,map,true,state.page,state.zoom)
+      return display(state.name,data,map,true,state.page,state.zoom,state.continuous)
     },
     async patch(changes,newMap) {
       if (state?.format!=='xlsx') return false
@@ -197,11 +260,17 @@ export function createPreview(stage) {
     },
     async goToPage(page) {
       if (!state || !Number.isInteger(page)) throw Error('Invalid page')
+      if (scroll) return await scroll.jump(page) ? state : null
       return display(state.name,null,map,false,page,state.zoom)
     },
     async setZoom(zoom) {
       if (!state || !Number.isFinite(zoom) || zoom<0) throw Error('Invalid zoom')
-      return display(state.name,null,map,false,state.page,zoom)
+      return display(state.name,null,map,false,state.page,zoom,state.continuous)
+    },
+    async setContinuous(enabled) {
+      if (!state?.pageCount) throw Error('Expected paged document')
+      if (!!enabled===state.continuous) return state
+      return display(state.name,null,map,false,state.page,state.zoom,!!enabled)
     },
     async jumpToSource({file,line,column=1}) {
       const point=anchors.filter(p=>p.file===file && p.line===line)
@@ -209,15 +278,18 @@ export function createPreview(stage) {
       if (!point) return false
       if (point.sheet) return engine.frame.contentWindow.viewer.jump(point.sheet,point.row,point.col)
       if (point.page!==state.page && !await view.goToPage(point.page)) return false
-      highlight(point)
+      const target=scroll ? scroll.canvas(point.page)||await scroll.jump(point.page) : canvas
+      if (!target || !anchors.includes(point)) return false
+      highlight(point,target)
       return true
     },
     destroy() {
       generation++
       destroyed=true
+      scroll?.destroy()
       engine?.destroy()
       article?.remove()
-      engine=state=article=canvas=pixels=mark=map=null
+      scroll=engine=state=article=canvas=mark=map=null
       anchors=[]
     }
   }

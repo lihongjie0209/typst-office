@@ -46,6 +46,7 @@ jobs:
           export NODE_PATH="$RUNNER_TEMP/pw/node_modules" CHROME="$(command -v google-chrome)"
           node tests/preview/browser.cjs
           node tests/preview/watch.cjs
+          node tests/preview/incremental.cjs
           bash preview/package.sh "$PWD/preview-results"
           npm install --prefix "$RUNNER_TEMP/consumer" --ignore-scripts --no-audit --no-fund "$PWD"/preview-results/*.tgz
           node tests/preview/sdk.cjs "$RUNNER_TEMP/consumer/node_modules/typst-office-preview"
@@ -59,6 +60,8 @@ jobs:
             preview/typst
             preview/README.md
             preview/report.typ
+            preview/word.typ
+            preview/orders.typ
             preview-results
             LICENSE
             NOTICE

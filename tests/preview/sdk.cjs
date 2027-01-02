@@ -75,6 +75,18 @@ async function test() {
     })
     assert.deepEqual(word,[null,'chapters.docx',2,2])
     assert.deepEqual(engines(),['doc','pdf'])
+    const navigation = await page.evaluate(async () => {
+      // A queued navigation must use the last accepted Word revision.
+      const stale = b.refresh(await sampleBytes('table-header.docx'))
+      const jumped = b.goToPage(2)
+      const [ignored, second] = await Promise.all([stale,jumped])
+      const continuous = await b.setContinuous(true)
+      await b.goToPage(1)
+      const single = await b.setContinuous(false)
+      return [ignored,second.pageCount,second.page,continuous.continuous,single.page,
+        document.querySelectorAll('#right canvas').length]
+    })
+    assert.deepEqual(navigation,[null,2,2,true,1,1])
     const recovered = await page.evaluate(async () => {
       let rejected = false
       try { await a.open('broken.pdf',new Uint8Array([1,2,3])) } catch { rejected = true }

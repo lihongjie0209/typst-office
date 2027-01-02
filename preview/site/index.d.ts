@@ -14,6 +14,8 @@ export interface PreviewState {
   readonly zoom:number
   readonly updatedTiles:number
   readonly totalTiles:number
+  readonly continuous:boolean
+  readonly reusedPages:number
   readonly skipped:boolean
   readonly updatedCells:number|null
   readonly missing:number
@@ -26,6 +28,7 @@ export interface Preview {
   refresh(data:Data,map?:SourceMap):Result
   patch(changes:(Cell & {value:string|number})[],map?:SourceMap):Promise<boolean>
   goToPage(page:number):Result
+  setContinuous(enabled:boolean):Result
   setZoom(zoom:number):Result
   jumpToSource(point:Source):Promise<boolean>
   destroy():void

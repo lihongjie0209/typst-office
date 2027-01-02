@@ -5,7 +5,7 @@
 ```sh
 ./typst-office-preview
 ./typst-office-preview report.typ --format pdf
-./typst-office-preview report.typ --format docx
+./typst-office-preview word.typ --format docx
 ./typst-office-preview orders.typ --format xlsx
 ./typst-office-preview report.docx
 ```
@@ -21,10 +21,16 @@ Windows 使用同名 .exe。无参数可打开七个示例或本地文件。输�
 | 输出 | 定位 | 局部更新和退回条件 |
 | --- | --- | --- |
 | PDF | Typst 文字片段的归一化矩形，最多 32768 个 | 重新打开 PDF。当前页指纹一致时跳过栅格化，否则离屏绘制当前页，只写入变化的 128 × 128 像素图块 |
-| DOCX | 按阅读顺序将最多 20000 个源码片段匹配到前 512 页正文和表格物理行。重复文字、浮动内容或换行可能近似或缺失 | 重新分页，绘制指令、字体、媒体、页面尺寸、背景和分辨率一致时复用当前页。变化时离屏绘制当前页，只更新变化图块。尚无段落级增量排版 |
-| XLSX | 最多 4096 个显式单元格，支持合并、excel.at。动态展开与原生表格可能缺失 | 同类型普通数字、文本原位更新，重绘活动表视口。公式、样式或结构变化、复杂部件、超过 8 MiB 的包或超过 256 处更新时重新打开 |
+| DOCX | 按阅读顺序将最多 20000 个源码片段匹配到前 512 页正文和表格物理行。重复文字、浮动内容或换行可能近似或缺失 | 正文纯文本修改且段落和文本片段结构不变时，复用未变段落并从安全边界重新分页。仍需导入并比较整个 DOCX。样式、媒体、结构变化或缺字时完整打开。当前页绘制内容和分辨率未变时跳过栅格化 |
+| XLSX | 最多 4096 个显式单元格，支持合并、excel.at。动态展开与原生表格可能缺失 | 同类型数字和文本原位更新，自动重算依赖它们的普通 A1 公式，包括范围和跨表引用。公式表达式、样式或结构变化，共享或数组公式、手动计算、复杂部件、超过 8 MiB 的包或超过 256 处更新时重新打开 |
 
 每 250 毫秒检查一次版本。服务只保留当前快照和上一个版本到当前版本的工作簿差分。错过版本、校验失败或无法原位更新时重新取完整文件。页面的图块统计仅表示写到可见画布的范围。
+
+## 连续滚动和重算
+
+PDF 和 Word 默认单页显示。点击工具栏的「连续滚动」可切换到多页视图，翻页、源码跳转和缩放仍可用。刷新时保持当前页和页内偏移。浏览器为每页存储尺寸，最多挂载 9 张画布，同时最多请求 2 页。PDF 混合尺寸页面进入视口后校正高度。极小页面在单屏超过 9 页时只加载焦点附近的页面。此限制针对画布，文档解析和排版仍会占用内存。
+
+用 word.typ 滚动到第 32 页，修改最后一段并保存，状态栏会显示复用页数。用 orders.typ 将苹果数量从 25 改成 32，Orders 的合计与 Summary 的跨表引用会同步变化。状态栏的单元格数仅统计直接更新的输入。公式缓存不会作为用户输入写入，遇到不支持的改动时会重开工作簿。
 
 ## 独立浏览器 SDK
 
@@ -36,12 +42,13 @@ const stage = document.querySelector('main')
 const view = createPreview(stage)
 stage.addEventListener('typst-source', e => console.log(e.detail))
 await view.open('report.pdf', await (await fetch('/report.pdf')).arrayBuffer())
+await view.setContinuous(true)
 await view.setZoom(1.25)
 await view.refresh(await (await fetch('/report.pdf')).arrayBuffer())
 view.destroy()
 ```
 
-可向 open 或 refresh 额外传入配套服务 /revision 响应中的 map，再调用 jumpToSource。每次提交触发 typst-render，事件 detail 包含当前页和更新统计。被新请求取代的加载返回 null。Excel 的 patch 仅接受由同版本比较得出的安全更新，返回 false 时需 refresh。接口详见 site/index.d.ts。
+可向 open 或 refresh 额外传入配套服务 /revision 响应中的 map，再调用 jumpToSource。每次提交触发 typst-render，事件 detail 包含当前页、continuous、reusedPages 和更新统计，后台页面加载错误触发 typst-error。被新请求取代的加载返回 null。Excel 的 patch 仅接受由同版本比较得出的安全更新，返回 false 时需 refresh。接口详见 site/index.d.ts。
 
 ## 验收边界
 
@@ -69,5 +76,5 @@ cargo +1.96.0 run --locked --manifest-path preview/Cargo.toml -- --site preview/
 
 - [Mozilla PDF.js](https://github.com/mozilla/pdf.js) 使用 pdfjs-dist 6.5.438，遵循 Apache-2.0。脚本、Worker、字符映射、标准字体和图像解码器随包提供，查看 PDF 不需要连接 CDN。
 
-- [OpenDoc 65502f3](https://github.com/lihongjie0209/opendoc/commit/65502f3dd6899003431c6475169ab17e250fee7b) 和 [OpenCalc 0efa6f6](https://github.com/lihongjie0209/opencalc/commit/0efa6f6198f279a48f9e09a43c6b645d6576c5b5) 来自 CasualOffice，遵循 Apache-2.0。此构建包含分节页码、跨页表头、图表字号和打印名称修复。包版本号沿用上游，复现请以提交号为准。
+- [OpenDoc 1028012](https://github.com/lihongjie0209/opendoc/commit/1028012b2bad77cd3fb5511ad3a81d02d909dbce) 和 [OpenCalc 0efa6f6](https://github.com/lihongjie0209/opencalc/commit/0efa6f6198f279a48f9e09a43c6b645d6576c5b5) 来自 CasualOffice，遵循 Apache-2.0。此构建包含分节页码、跨页表头、图表字号和打印名称修复。包版本号沿用上游，复现请以提交号为准。
 - 字体含 Noto Sans SC、Noto Sans Math 及引擎自带字体，授权文件位于 site/assets/licenses 及各引擎字体目录。

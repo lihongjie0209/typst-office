@@ -10,16 +10,19 @@ let live=true, version='', busy=false
 stage.addEventListener('typst-render',({detail:s})=>{
   $('name').textContent=s.name
   $('tools').hidden=!s.pageCount
+  $('continuous').setAttribute('aria-pressed',String(s.continuous))
   $('prev').disabled=s.page<=1
   $('next').disabled=s.page>=s.pageCount
   $('pages').textContent=s.page+' / '+s.pageCount
   $('scale').value=s.zoom ? Math.round(s.zoom*100)+'%' : '0'
   const label={pdf:'PDF.js',docx:'OpenDoc',xlsx:'OpenCalc'}[s.format]
   const info=s.updatedCells!=null ? '更新 '+s.updatedCells+' 格' : s.skipped ? '复用当前页' :
-    s.pageCount ? '更新 '+s.updatedTiles+' / '+s.totalTiles+' 图块' : '工作簿'
-  $('status').textContent=label+' · 已渲染 · '+info+(s.missing ? ' · 缺少 '+s.missing+' 个字形' : '')
+    s.continuous ? '连续滚动' : s.pageCount ? '更新 '+s.updatedTiles+' / '+s.totalTiles+' 图块' : '工作簿'
+  $('status').textContent=label+' · 已渲染 · '+info+(s.reusedPages ? ' · 复用 '+s.reusedPages+' 页排版' : '')+(s.missing ? ' · 缺少 '+s.missing+' 个字形' : '')
 })
 function failed(err){$('status').textContent='预览失败 · '+err.message}
+stage.addEventListener('typst-error',event=>failed(event.detail))
+$('continuous').onclick=()=>view.setContinuous(!view.state.continuous).catch(failed)
 $('prev').onclick=()=>view.goToPage(view.state.page-1).catch(failed)
 $('next').onclick=()=>view.goToPage(view.state.page+1).catch(failed)
 $('scale').onchange=()=>view.setZoom(parseFloat($('scale').value)/100).catch(failed)
