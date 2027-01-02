@@ -81,4 +81,5 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/office-sdk"
           cargo +1.96.0 test --locked --workspace
+          cargo +1.96.0 test --locked --workspace --test performance -- --ignored --test-threads=1
           cargo +1.96.0 package --locked --workspace --no-verify

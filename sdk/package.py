@@ -10,7 +10,7 @@ import toml
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT / "sdk"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 REPO = "https://github.com/lihongjie0209/typst-office"
 INTERNAL = ["typst-utils", "typst-macros", "typst-syntax", "typst-library"]
 MODULES = ["typst", "typst-eval", "typst-layout", "typst-realize", "typst-html",
@@ -115,6 +115,10 @@ def stage(out, package, sources):
                 "dependencies": {k: dependency(k, v) for k, v in config["dependencies"].items()}
             }
     if public:
+        deps["cap-std"] = {"version": "3.4.6"}
+        deps["fontdb"] = {"version": "0.23"}
+        deps["serde_json"] = dependency("serde_json", {})
+        deps["rayon"] = dependency("rayon", {})
         # Krilla 0.8.2 has no PDF widget support. Fail explicitly for forms.
         subprocess.run(["git", "apply", str(SDK / "compat/krilla.patch")], cwd=dest, check=True)
         (dest / "src/typst_pdf/form.rs").unlink()

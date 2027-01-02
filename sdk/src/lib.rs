@@ -1,6 +1,15 @@
 #![doc = include_str!("../README.md")]
 
+mod data;
+mod fonts;
+mod project;
 mod space_discarding;
+
+use cap_std::fs::Dir;
+use project::Sources;
+pub use project::{CompilerBuilder, Document, compile_batch};
+use std::sync::Mutex;
+use typst::foundations::Dict;
 // The combined compiler modules retain upstream public APIs that are private here.
 #[allow(dead_code, unused_imports)]
 mod typst;
@@ -60,12 +69,14 @@ pub enum Format {
     Pdf,
 }
 
-/// Reusable in-memory compiler. Only explicitly registered files are readable.
+/// Reusable compiler. Local file access requires an explicit project root.
 pub struct Compiler {
     library: LazyHash<Library>,
     fonts: Vec<Font>,
     book: LazyHash<FontBook>,
     files: HashMap<FileId, Bytes>,
+    root: Option<Dir>,
+    sources: Mutex<Sources>,
 }
 
 fn file_id(path: &str) -> Result<FileId, Error> {
@@ -80,17 +91,31 @@ impl Default for Compiler {
 }
 
 impl Compiler {
-    /// Load the bundled Typst fonts. No system font scan or package downloads.
+    /// Load the bundled fonts with no disk or system font access.
     pub fn new() -> Self {
-        let fonts: Vec<_> = typst_assets::fonts()
-            .flat_map(|data| Font::iter(Bytes::new(data)))
-            .collect();
-        Self {
-            library: LazyHash::new(Library::new([typst_pdf::FORMAT])),
-            book: LazyHash::new(FontBook::from_fonts(&fonts)),
-            fonts,
-            files: HashMap::new(),
-        }
+        Self::builder()
+            .build()
+            .expect("default builder needs no external resources")
+    }
+
+    /// Configure a filesystem root and font discovery.
+    pub fn builder() -> CompilerBuilder {
+        CompilerBuilder::default()
+    }
+
+    /// Compile markup from memory as main.typ.
+    pub fn source<'a>(&'a self, text: &'a str) -> Document<'a> {
+        Document::new(self, Some(text), "main.typ")
+    }
+
+    /// Select an entry file in the virtual project or configured root.
+    pub fn document<'a>(&'a self, path: &'a str) -> Document<'a> {
+        Document::new(self, None, path)
+    }
+
+    /// Number of registered font faces, including bundled fonts.
+    pub fn font_count(&self) -> usize {
+        self.fonts.len()
     }
 
     /// Register all faces in a font or collection and return the face count.
@@ -134,54 +159,100 @@ impl Compiler {
 
     /// Compile virtual main.typ and collect warnings from both compilation and encoding.
     pub fn compile(&self, text: &str, format: Format) -> Result<Export, Error> {
-        let world = MemoryWorld {
-            compiler: self,
-            source: Source::new(file_id("main.typ")?, text),
-        };
-        match format {
-            Format::Docx => world.export(|doc| Warned {
-                output: typst_docx::docx(doc),
-                warnings: Default::default(),
-            }),
-            Format::Xlsx => world.export(|doc| Warned {
-                output: typst_xlsx::xlsx(doc),
-                warnings: Default::default(),
-            }),
-            Format::Pdf => world.export(|doc| typst_pdf::pdf(doc, &Default::default())),
+        self.source(text).compile(format)
+    }
+
+    fn read(&self, id: FileId) -> FileResult<Bytes> {
+        if let Some(file) = self.files.get(&id) {
+            return Ok(file.clone());
         }
+        let root = self.root.as_ref().ok_or(FileError::AccessDenied)?;
+        if !matches!(id.root(), VirtualRoot::Project) {
+            return Err(FileError::AccessDenied);
+        }
+        let path = id.vpath().realize(std::path::Path::new(""))?;
+        let bytes = root.read(&path).map_err(|e| FileError::from_io(e, &path))?;
+        Ok(Bytes::new(bytes))
     }
 }
 
 struct MemoryWorld<'a> {
     compiler: &'a Compiler,
-    source: Source,
+    library: &'a LazyHash<Library>,
+    main: FileId,
+    files: Mutex<HashMap<FileId, FileResult<Bytes>>>,
 }
 
 impl MemoryWorld<'_> {
-    fn diagnostic(&self, d: SourceDiagnostic) -> String {
-        let mut message = d.message.to_string();
-        if let Some(id) = d.span.id()
-            && let Ok(source) = self.source(id)
-            && let Some(range) = self.range(d.span)
-            && let Some((row, col)) = source.lines().byte_to_line_column(range.start)
-        {
-            message = format!(
-                "{}:{}:{}: {message}",
-                id.vpath().get_without_slash(),
-                row + 1,
-                col + 1
-            );
+    fn compile(&self, format: Format) -> Result<Report, Vec<Diagnostic>> {
+        match format {
+            Format::Docx => self.export(|doc| Warned {
+                output: typst_docx::docx(doc),
+                warnings: Default::default(),
+            }),
+            Format::Xlsx => self.export(|doc| Warned {
+                output: typst_xlsx::xlsx(doc),
+                warnings: Default::default(),
+            }),
+            Format::Pdf => self.export(|doc| typst_pdf::pdf(doc, &Default::default())),
         }
-        for hint in d.hints {
-            message.push_str(&format!("\nhint: {}", hint.v));
+    }
+}
+
+/// Compiler message with one-based source coordinates when available.
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub message: String,
+    pub file: Option<String>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub hints: Vec<String>,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(file) = &self.file {
+            write!(f, "{file}")?;
+            if let (Some(line), Some(column)) = (self.line, self.column) {
+                write!(f, ":{line}:{column}")?;
+            }
+            write!(f, ": ")?;
         }
-        message
+        f.write_str(&self.message)?;
+        for hint in &self.hints {
+            write!(f, "\nhint: {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Output with structured warnings from compilation and encoding.
+#[derive(Debug)]
+pub struct Report {
+    pub bytes: Vec<u8>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+impl MemoryWorld<'_> {
+    fn diagnostic(&self, d: SourceDiagnostic) -> Diagnostic {
+        let id = d.span.id();
+        let position = id.and_then(|id| {
+            let source = self.source(id).ok()?;
+            source.lines().byte_to_line_column(self.range(d.span)?.start)
+        });
+        Diagnostic {
+            message: d.message.to_string(),
+            file: id.map(|id| id.vpath().get_without_slash().to_owned()),
+            line: position.map(|p| p.0 + 1),
+            column: position.map(|p| p.1 + 1),
+            hints: d.hints.into_iter().map(|h| h.v.to_string()).collect(),
+        }
     }
 
     fn export<T: Output>(
         &self,
         encode: impl FnOnce(&T) -> Warned<SourceResult<Vec<u8>>>,
-    ) -> Result<Export, Error> {
+    ) -> Result<Report, Vec<Diagnostic>> {
         let Warned { output, mut warnings } = typst::compile::<T>(self);
         let bytes = output
             .and_then(|doc| {
@@ -190,9 +261,9 @@ impl MemoryWorld<'_> {
                 result.output
             })
             .map_err(|errors| {
-                Error(errors.into_iter().map(|d| self.diagnostic(d)).collect())
+                errors.into_iter().map(|d| self.diagnostic(d)).collect::<Vec<_>>()
             })?;
-        Ok(Export {
+        Ok(Report {
             bytes,
             warnings: warnings.into_iter().map(|d| self.diagnostic(d)).collect(),
         })
@@ -201,28 +272,27 @@ impl MemoryWorld<'_> {
 
 impl World for MemoryWorld<'_> {
     fn library(&self) -> &LazyHash<Library> {
-        &self.compiler.library
+        self.library
     }
     fn book(&self) -> &LazyHash<FontBook> {
         &self.compiler.book
     }
     fn main(&self) -> FileId {
-        self.source.id()
+        self.main
     }
     fn source(&self, id: FileId) -> FileResult<Source> {
-        if id == self.main() {
-            return Ok(self.source.clone());
-        }
-        let file = self.file(id)?;
+        let bytes = self.file(id)?;
         let text =
-            std::str::from_utf8(file.as_slice()).map_err(|_| FileError::InvalidUtf8)?;
-        Ok(Source::new(id, text.trim_start_matches('\u{feff}')))
+            std::str::from_utf8(bytes.as_slice()).map_err(|_| FileError::InvalidUtf8)?;
+        Ok(self.compiler.parse(id, text.strip_prefix('\u{feff}').unwrap_or(text)))
     }
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        if id == self.main() {
-            return Ok(Bytes::new(self.source.text().as_bytes().to_vec()));
-        }
-        self.compiler.files.get(&id).cloned().ok_or(FileError::AccessDenied)
+        self.files
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| self.compiler.read(id))
+            .clone()
     }
     fn font(&self, index: usize) -> Option<Font> {
         self.compiler.fonts.get(index).cloned()

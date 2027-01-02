@@ -6,7 +6,7 @@ at runtime. Use Rust 1.96 or newer.
 
 ```toml
 [dependencies]
-typst-office = "0.1"
+typst-office = "0.2"
 ```
 
 ```rust
@@ -35,10 +35,70 @@ single `excel.workbook` as the document body. See the
 [Word](https://github.com/lihongjie0209/typst-office/tree/main/tests/docx)
 and [Excel](https://github.com/lihongjie0209/typst-office/tree/main/tests/xlsx) examples.
 
-Inputs live in a virtual project with `main.typ` as the entry point.
-Use `add_file("data.csv", bytes)` for data, images and local imports, and
-`add_font(bytes)` for additional fonts such as CJK fonts. Only bundled and
-registered fonts are available. There is no package downloader or system clock.
+## Binding application data
+
+Use a Rust value implementing `serde::Serialize` or a `serde_json::Value`.
+Values are passed as data and never interpolated into Typst source.
+
+```rust
+use typst_office::{Compiler, Format, compile_batch};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Report<'a> {
+    title: &'a str,
+    units: i64,
+}
+
+let compiler = Compiler::new();
+let data = Report { title: "Orders", units: 42 };
+let doc = compiler.source("= #sys.inputs.data.title\n#sys.inputs.data.units")
+    .data(&data)?;
+let sheet = compiler.source(r#"
+    #let d = sys.inputs.data
+    #excel.workbook(excel.sheet("Sales", excel.row(d.title, d.units)))
+"#).data(&data)?;
+
+let results = compile_batch(&[
+    (doc.clone(), Format::Docx), (doc, Format::Pdf), (sheet, Format::Xlsx),
+]);
+for result in results {
+    assert!(!result?.bytes.is_empty());
+}
+# Ok::<(), typst_office::Error>(())
+```
+
+Add `serde = { version = "1", features = ["derive"] }` for the struct example.
+Use `.input("year", &2027)` to set `sys.inputs.year`. Each request owns its
+inputs. Map keys must be strings. Integers must fit in i64 and floats must be
+finite. Null becomes Typst `none`. A batch preserves order, including failures.
+Use `compile_detailed` for file names, one-based lines and columns, and hints.
+
+## Projects and fonts
+
+```rust,no_run
+use typst_office::Compiler;
+let compiler = Compiler::builder()
+    .root("./templates")
+    .font_dir("./fonts")
+    .system_fonts(true)
+    .build()?;
+let bytes = compiler.document("reports/annual.typ").data(&2027)?.docx()?;
+# Ok::<(), typst_office::Error>(())
+```
+
+By default only explicitly registered files and bundled fonts are available.
+The virtual file `main.typ` is reserved for in-memory documents. Use
+`add_file("data.csv", bytes)` for data, images and local imports. Registered
+files override files under the optional project root. Relative imports resolve
+from the importing file. Disk files are read again for each export. A compiler
+caches parsed sources by exact content, up to 64 entries and 4 MiB of source
+text. Typst also maintains process-wide computation caches.
+
+Use `add_font(bytes)` for individual fonts. Font directories take precedence
+over discovered system fonts, followed by bundled fonts. Set the desired family
+in Typst, for example `#set text(font: ("Noto Sans CJK SC", "Libertinus Serif"))`.
+Supply your own CJK fonts. There is no package downloader or system clock.
 Use trusted sources or isolate compilation and impose external resource limits.
 
 This SDK uses the registry release of Krilla. Interactive PDF form fields
