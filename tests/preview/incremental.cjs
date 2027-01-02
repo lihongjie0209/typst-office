@@ -95,7 +95,7 @@ async function checkEdits(page,edit) {
   console.log('XLSX formula replacement and layout changes passed',patched)
 }
 
-async function checkPages(page, format, edit) {
+async function checkPages(page, format, edit, append) {
   const at = n => page.waitForFunction(({n,count})=>
     document.querySelector('#pages').textContent===n+' / '+count,{n,count})
   const toggle = page.locator('#continuous')
@@ -111,7 +111,7 @@ async function checkPages(page, format, edit) {
   const last = page.locator(`main [data-page="${count}"] canvas`)
   await last.waitFor()
   const before = await last.evaluate(c=>c.toDataURL())
-  edit(pages('Revised final page'))
+  edit(pages(append ? 'Revised final page\n\nOne extra paragraph' : 'Revised final page'))
   await page.waitForFunction(()=>document.querySelector('.source-lines').textContent.includes('Revised final page'))
   await at(count)
   if (format==='docx') {
@@ -136,12 +136,14 @@ async function checkPages(page, format, edit) {
   console.log(format.toUpperCase(),'virtual scrolling, refresh and full-render parity passed')
 }
 
-async function exercise(browser,format) {
+async function exercise(browser,format,fallback=false) {
   const dir=mkdtempSync(join(tmpdir(),'typst-incremental-'))
   const source=join(dir,'report.typ')
   const edit=text=>writeFileSync(source,text)
   edit(format==='xlsx' ? workbook(3) : pages('Original final page'))
-  const server=spawn(process.env.PREVIEW_BIN,[source,'--format',format,'--port','0'],{
+  const args=[source,'--format',format,'--port','0']
+  if (fallback) args.push('--memory')
+  const server=spawn(process.env.PREVIEW_BIN,args,{
     stdio:['ignore','pipe','pipe'],
   })
   const exited=once(server,'exit')
@@ -160,12 +162,13 @@ async function exercise(browser,format) {
       window.latest=detail
       if (detail.reusedPages>0) window.lastReuse=detail.reusedPages
     },true))
+    if (fallback) await page.addInitScript(()=>{ window.WebSocket=undefined })
     await page.goto(url)
     if (format==='xlsx') {
       await checkWorkbook(page,edit)
       await checkEdits(page,edit)
     }
-    else await checkPages(page,format,edit)
+    else await checkPages(page,format,edit,fallback)
     assert.deepEqual(errors,[])
   } catch (err) {
     console.error(format,diagnostics)
@@ -184,6 +187,8 @@ async function run() {
   const browser=await chromium.launch({executablePath:process.env.CHROME})
   try {
     for (const format of ['pdf','docx','xlsx']) await exercise(browser,format)
+    // Add a paragraph in the embedded compiler with HTTP fallback.
+    await exercise(browser,'docx',true)
   } finally {
     await browser.close()
   }

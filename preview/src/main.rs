@@ -4,7 +4,7 @@ mod styles;
 mod ws;
 mod xlsx;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use typst_layout::PagedDocument;
 use typst_office_preview::Session;
@@ -160,11 +160,15 @@ fn monitor(live: Arc<Live>, source: Option<PathBuf>, format: String) {
     } else {
         None
     };
+    let mut last_edit = None;
     let mut serial = 0u64;
     let mut file_version = String::new();
     loop {
         if let Some(session) = &mut session {
             if serial == 0 || session.changed() {
+                if serial > 0 {
+                    last_edit = Some(Instant::now());
+                }
                 serial += 1;
                 let target = if format == "pdf" { "native" } else { &format };
                 match session.compile(target) {
@@ -222,7 +226,10 @@ fn monitor(live: Arc<Live>, source: Option<PathBuf>, format: String) {
                 live.events.send_replace(json!({"version":file_version,"error":null}));
             }
         }
-        std::thread::sleep(Duration::from_millis(60));
+        // Speed up bursts of saves, but limit metadata I/O on slow mounts.
+        // The initial compile and the external CLI keep the idle cadence.
+        let active = last_edit.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(if active { 10 } else { 60 }));
     }
 }
 
